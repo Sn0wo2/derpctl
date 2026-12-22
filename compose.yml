@@ -1,0 +1,5 @@
+name: derpctl
+
+services:
+  app:
+    image: ghcr.io/sn0wo2/derpctl:${TAG:-latest}
