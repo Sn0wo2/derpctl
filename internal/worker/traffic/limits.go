@@ -13,17 +13,17 @@ import (
 
 const maxChunk = derp.MaxPacketSize + derp.KeyLen
 
-type bucket struct {
+type Bucket struct {
 	sync.Mutex
 	limiter *rate.Limiter
 }
 
 type Limits struct {
-	up, down bucket
+	up, down Bucket
 }
 
 func (l *Limits) Set(upBps, downBps int64) {
-	for i, b := range [2]*bucket{&l.up, &l.down} {
+	for i, b := range [2]*Bucket{&l.up, &l.down} {
 		bps := [2]int64{upBps, downBps}[i]
 		burst := int(min(max(maxChunk, bps), math.MaxInt32))
 
@@ -70,13 +70,13 @@ func Allow(n int, src, dst *Limits) bool {
 	return (a == nil || a.AllowN(now, n)) && (b == nil || b.AllowN(now, n))
 }
 
-type deadline struct {
+type Deadline struct {
 	mu      sync.Mutex
 	at      time.Time
 	changed chan struct{}
 }
 
-func (d *deadline) set(t time.Time) {
+func (d *Deadline) Set(t time.Time) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
@@ -87,7 +87,7 @@ func (d *deadline) set(t time.Time) {
 	}
 }
 
-func (b *bucket) wait(ctx context.Context, d *deadline, n int) error {
+func (b *Bucket) Wait(ctx context.Context, d *Deadline, n int) error {
 	b.Lock()
 	if b.limiter == nil {
 		b.Unlock()

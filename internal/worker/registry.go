@@ -5,12 +5,11 @@ import (
 
 	"github.com/Sn0wo2/caelum"
 
-	"github.com/Sn0wo2/derpctl/internal/logx"
 	"github.com/Sn0wo2/derpctl/internal/wire"
 	"github.com/Sn0wo2/derpctl/internal/worker/traffic"
 )
 
-func (w *Worker) kick(c *traffic.Session, reason string) {
+func (w *Worker) Kick(c *traffic.Session, reason string) {
 	if c.Reason.CompareAndSwap(nil, &reason) {
 		w.metrics.kicks.WithLabelValues(reason).Inc()
 
@@ -18,7 +17,7 @@ func (w *Worker) kick(c *traffic.Session, reason string) {
 	}
 }
 
-func (w *Worker) register(c *traffic.Session) bool {
+func (w *Worker) Register(c *traffic.Session) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -31,21 +30,11 @@ func (w *Worker) register(c *traffic.Session) bool {
 	return true
 }
 
-func (w *Worker) closeConns() {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	for _, c := range w.conns {
-		w.kick(c, "shutdown")
-	}
-}
-
-func (w *Worker) liveConns() []wire.Conn {
+func (w *Worker) LiveConns() []wire.Conn {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
 	conns := make([]wire.Conn, 0, len(w.conns))
-
 	for _, c := range w.conns {
 		if c.Key != "" {
 			conns = append(conns, wire.Conn{
@@ -63,12 +52,11 @@ func (w *Worker) liveConns() []wire.Conn {
 	return conns
 }
 
-func (w *Worker) traffic() (up, down int64) {
+func (w *Worker) Traffic() (up, down int64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
 	up, down = w.finishedUp, w.finishedDown
-
 	for _, c := range w.conns {
 		if c.Key != "" && c.Transport != wire.TransportRelay {
 			up += c.Up.Load()
@@ -79,14 +67,14 @@ func (w *Worker) traffic() (up, down int64) {
 	return up, down
 }
 
-func (w *Worker) appendPending() {
+func (w *Worker) AppendPending() {
 	if len(w.pending) == 0 {
 		return
 	}
 
 	if err := w.ledger.Append(w.pending); err != nil {
 		w.ledgerBlocked.Store(true)
-		logx.Error("ledger append failed", caelum.Int("pending", len(w.pending)), caelum.Err(err))
+		_ = caelum.Error("ledger append failed", caelum.Int("pending", len(w.pending)), caelum.Err(err))
 
 		return
 	}
@@ -95,11 +83,11 @@ func (w *Worker) appendPending() {
 	w.ledgerBlocked.Store(false)
 }
 
-func (w *Worker) flush() {
+func (w *Worker) Flush() {
 	w.flushMu.Lock()
 	defer w.flushMu.Unlock()
 
-	w.appendPending()
+	w.AppendPending()
 
 	var (
 		recs   []wire.Record
@@ -109,14 +97,12 @@ func (w *Worker) flush() {
 	w.mu.Lock()
 
 	at := time.Now().UTC()
-
 	for _, c := range w.conns {
 		if rec, ok := c.Take(at); ok {
 			recs = append(recs, rec)
 			owners = append(owners, c)
 		}
 	}
-
 	w.mu.Unlock()
 
 	err := w.ledger.Append(recs)
@@ -124,7 +110,7 @@ func (w *Worker) flush() {
 		return
 	}
 
-	logx.Error("ledger append failed", caelum.Err(err))
+	_ = caelum.Error("ledger append failed", caelum.Err(err))
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -135,7 +121,7 @@ func (w *Worker) flush() {
 	}
 }
 
-func (w *Worker) finish(sessions ...*traffic.Session) {
+func (w *Worker) Finish(sessions ...*traffic.Session) {
 	defer w.app.End()
 
 	w.flushMu.Lock()
@@ -175,5 +161,5 @@ func (w *Worker) finish(sessions ...*traffic.Session) {
 		})
 	}
 	w.mu.Unlock()
-	w.appendPending()
+	w.AppendPending()
 }

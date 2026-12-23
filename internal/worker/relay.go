@@ -17,89 +17,86 @@ import (
 	"tailscale.com/ipn"
 	"tailscale.com/tsnet"
 
-	"github.com/Sn0wo2/derpctl/internal/logx"
 	"github.com/Sn0wo2/derpctl/internal/wire"
-	"github.com/Sn0wo2/derpctl/internal/worker/peer"
+	"github.com/Sn0wo2/udprelay"
 )
 
 const maxRelayBackoff = 5 * time.Minute
 
-type relay struct {
+type Relay struct {
 	srv    *tsnet.Server
 	port   uint16
 	static []netip.AddrPort
 }
 
-type relaySupervisor struct {
-	worker *Worker
-
+type RelaySupervisor struct {
+	worker  *Worker
 	mu      sync.Mutex
 	desired *wire.RelayConfig
 	wake    chan struct{}
 }
 
-func newRelaySupervisor(w *Worker) (*relaySupervisor, error) {
+func NewRelaySupervisor(w *Worker) (*RelaySupervisor, error) {
 	cfg := w.cfg
 	if cfg.RelayAuthKey == "" && cfg.RelayStateDir == "" {
 		return nil, errors.New("relay requires --relay-auth-key or an existing --relay-state-dir")
 	}
 
-	return &relaySupervisor{worker: w, wake: make(chan struct{}, 1)}, nil
+	return &RelaySupervisor{worker: w, wake: make(chan struct{}, 1)}, nil
 }
 
-func (s *relaySupervisor) Enable(app *nodus.Context) error {
-	launch := func(plan wire.RelayConfig) *nodus.Context {
-		r, err := newRelay(s.worker.cfg, plan)
-		if err != nil {
-			logx.Error("relay start failed", caelum.Err(err))
-
-			return nil
-		}
-
-		child := app.Fork().WithErrorHandler(func(*nodus.Context, error) error { return nil })
-		if _, err := child.Register(r.srv); err != nil {
-			_ = r.srv.Close()
-
-			child.Stop(err)
-
-			return nil
-		}
-
-		if err := child.Go(func(ctx context.Context) error {
-			defer child.Stop(nil)
-
-			if err := r.serve(ctx, s.worker); err != nil && ctx.Err() == nil {
-				logx.Error("relay stopped", caelum.Err(err))
-			}
-
-			return nil
-		}); err != nil {
-			child.Stop(err)
-		}
-
-		return child
-	}
-
+func (s *RelaySupervisor) Enable(app *nodus.Context) error {
 	return app.Go(func(ctx context.Context) error {
+		w := s.worker
+
 		var (
-			running *nodus.Context
+			stop    func()
+			stopped chan struct{}
 			retry   *time.Timer
+			fire    <-chan time.Time
 			key     string
 			backoff = time.Second
 		)
 
-		defer func() {
-			if running != nil {
-				_ = running.Close()
+		halt := func() {
+			if stop != nil {
+				stop()
+				<-stopped
+				stop, stopped = nil, nil
 			}
 
 			if retry != nil {
 				retry.Stop()
+				retry, fire = nil, nil
 			}
-		}()
+		}
+		defer halt()
 
+		launch := func(plan wire.RelayConfig) {
+			r, err := NewRelay(w.cfg, plan)
+			if err != nil {
+				_ = caelum.Error("relay start failed", caelum.Err(err))
+
+				return
+			}
+
+			rctx, cancel := context.WithCancel(ctx)
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				defer cancel()
+				defer func() { _ = r.srv.Close() }()
+
+				if err := r.Serve(rctx, w); err != nil && rctx.Err() == nil {
+					_ = caelum.Error("relay stopped", caelum.Err(err))
+				}
+			}()
+
+			stop, stopped = func() { cancel(); _ = r.srv.Close() }, done
+		}
 		for {
-			plan := s.plan()
+			plan := s.Plan()
 
 			next := "disabled"
 			if plan.Enabled {
@@ -107,53 +104,34 @@ func (s *relaySupervisor) Enable(app *nodus.Context) error {
 			}
 
 			if next != key {
-				if running != nil {
-					_ = running.Close()
-					running = nil
-				}
-
-				if retry != nil {
-					retry.Stop()
-					retry = nil
-				}
+				halt()
 
 				key, backoff = next, time.Second
 
 				if plan.Enabled {
-					running = launch(plan)
+					launch(plan)
 				}
-			}
-
-			var (
-				done <-chan struct{}
-				fire <-chan time.Time
-			)
-
-			if running != nil {
-				done = running.Closed()
-			}
-
-			if retry != nil {
-				fire = retry.C
 			}
 
 			select {
 			case <-ctx.Done():
 				return nil
 			case <-s.wake:
-			case <-done:
-				running = nil
+			case <-stopped:
+				stop, stopped = nil, nil
 				retry = time.NewTimer(backoff)
+				fire = retry.C
 				backoff = min(backoff*2, maxRelayBackoff)
 			case <-fire:
-				retry = nil
-				running = launch(plan)
+				retry, fire = nil, nil
+
+				launch(plan)
 			}
 		}
 	})
 }
 
-func (s *relaySupervisor) update(p *wire.RelayConfig) {
+func (s *RelaySupervisor) Update(p *wire.RelayConfig) {
 	s.mu.Lock()
 	s.desired = p
 	s.mu.Unlock()
@@ -164,7 +142,7 @@ func (s *relaySupervisor) update(p *wire.RelayConfig) {
 	}
 }
 
-func (s *relaySupervisor) plan() wire.RelayConfig {
+func (s *RelaySupervisor) Plan() wire.RelayConfig {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -182,7 +160,7 @@ func (s *relaySupervisor) plan() wire.RelayConfig {
 	}
 }
 
-func newRelay(cfg Config, rc wire.RelayConfig) (*relay, error) {
+func NewRelay(cfg Config, rc wire.RelayConfig) (*Relay, error) {
 	envknob.SetNoLogsNoSupport()
 
 	if rc.Port < 0 || rc.Port > math.MaxUint16 {
@@ -199,22 +177,26 @@ func newRelay(cfg Config, rc wire.RelayConfig) (*relay, error) {
 		static = append(static, ap)
 	}
 
-	return &relay{
+	return &Relay{
 		srv: &tsnet.Server{
 			Dir:           cmp.Or(cfg.RelayStateDir, filepath.Join(cfg.DataDir, "relay")),
 			Hostname:      rc.Hostname,
 			AuthKey:       cfg.RelayAuthKey,
 			ControlURL:    rc.ControlURL,
 			AdvertiseTags: rc.Tags,
-			Logf:          logx.Logf("relay: ", caelum.LevelDebug),
-			UserLogf:      logx.Logf("relay: ", caelum.LevelInfo),
+			Logf: func(format string, args ...any) {
+				_ = caelum.Log(caelum.LevelDebug, "relay: "+fmt.Sprintf(format, args...))
+			},
+			UserLogf: func(format string, args ...any) {
+				_ = caelum.Log(caelum.LevelInfo, "relay: "+fmt.Sprintf(format, args...))
+			},
 		},
 		port:   uint16(rc.Port),
 		static: static,
 	}, nil
 }
 
-func (r *relay) serve(ctx context.Context, w *Worker) error {
+func (r *Relay) Serve(ctx context.Context, w *Worker) error {
 	if _, err := r.srv.Up(ctx); err != nil {
 		return err
 	}
@@ -224,7 +206,7 @@ func (r *relay) serve(ctx context.Context, w *Worker) error {
 		return err
 	}
 
-	if err := peer.Attach(r.srv.Sys(), w); err != nil {
+	if err := udprelay.Attach(r.srv.Sys(), w); err != nil {
 		return err
 	}
 
@@ -242,7 +224,7 @@ func (r *relay) serve(ctx context.Context, w *Worker) error {
 		return fmt.Errorf("enable relay server: %w", err)
 	}
 
-	logx.Info("peer relay enabled", caelum.Int("udp_port", int(port)))
+	_ = caelum.Info("peer relay enabled", caelum.Int("udp_port", int(port)))
 
 	<-ctx.Done()
 

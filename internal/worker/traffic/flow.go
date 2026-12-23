@@ -1,17 +1,8 @@
 package traffic
 
-import (
-	"net/netip"
+import "github.com/Sn0wo2/udprelay"
 
-	"tailscale.com/types/key"
+type (
+	Gate = udprelay.Gate
+	Flow = udprelay.Flow
 )
-
-type Gate interface {
-	OpenRelay(nodes [2]key.NodePublic, addrs [2]netip.AddrPort) Flow
-}
-
-type Flow interface {
-	Forward(sender, bytes int) bool
-	Closed() bool
-	Close()
-}

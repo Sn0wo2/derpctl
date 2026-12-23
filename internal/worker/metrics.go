@@ -1,16 +1,17 @@
 package worker
 
 import (
+	"github.com/Sn0wo2/derpctl/internal/wire"
+
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-type metrics struct {
-	relayActive   prometheus.Gauge
-	relayAccepted prometheus.Counter
-	relayRejected prometheus.Counter
-	relayLimited  prometheus.Counter
-	relayBytes    prometheus.Counter
-
+type Metrics struct {
+	relayActive    prometheus.Gauge
+	relayAccepted  prometheus.Counter
+	relayRejected  prometheus.Counter
+	relayLimited   prometheus.Counter
+	relayBytes     prometheus.Counter
 	reg            *prometheus.Registry
 	collectors     []prometheus.Collector
 	connections    prometheus.Gauge
@@ -21,7 +22,7 @@ type metrics struct {
 	policyDevices  prometheus.Gauge
 }
 
-func newMetrics(w *Worker, reg *prometheus.Registry) (*metrics, error) {
+func NewMetrics(w *Worker, reg *prometheus.Registry) (*Metrics, error) {
 	bytesTotal := func(direction string, value func() float64) prometheus.Collector {
 		return prometheus.NewCounterFunc(prometheus.CounterOpts{
 			Name:        "derpctl_worker_bytes_total",
@@ -29,14 +30,12 @@ func newMetrics(w *Worker, reg *prometheus.Registry) (*metrics, error) {
 			ConstLabels: prometheus.Labels{"direction": direction},
 		}, value)
 	}
-
 	conns := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "derpctl_worker_connections_total",
 		Help: "DERP connections by admission result.",
 	}, []string{"result"})
-
 	relayConns := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "derpctl_worker_relay_sessions_total", Help: "Peer Relay pairs by admission result."}, []string{"result"})
-	m := &metrics{
+	m := &Metrics{
 		relayActive:   prometheus.NewGauge(prometheus.GaugeOpts{Name: "derpctl_worker_relay_active_sessions", Help: "Active Peer Relay pairs."}),
 		relayAccepted: relayConns.WithLabelValues("accepted"),
 		relayRejected: relayConns.WithLabelValues("rejected"),
@@ -70,22 +69,23 @@ func newMetrics(w *Worker, reg *prometheus.Registry) (*metrics, error) {
 			Name: "derpctl_worker_ledger_pending_records",
 			Help: "Ledger records not yet acknowledged by the manager.",
 		}, func() float64 {
-			n, _ := w.ledger.PendingCount()
+			var n int64
+
+			_ = w.ledger.db.Model(&wire.Record{}).Count(&n).Error
 
 			return float64(n)
 		}),
 		bytesTotal("up", func() float64 {
-			up, _ := w.traffic()
+			up, _ := w.Traffic()
 
 			return float64(up)
 		}),
 		bytesTotal("down", func() float64 {
-			_, down := w.traffic()
+			_, down := w.Traffic()
 
 			return float64(down)
 		}),
 	}
-
 	if err := m.reg.Register(m); err != nil {
 		return nil, err
 	}
@@ -93,19 +93,19 @@ func newMetrics(w *Worker, reg *prometheus.Registry) (*metrics, error) {
 	return m, nil
 }
 
-func (m *metrics) Describe(ch chan<- *prometheus.Desc) {
+func (m *Metrics) Describe(ch chan<- *prometheus.Desc) {
 	for _, c := range m.collectors {
 		c.Describe(ch)
 	}
 }
 
-func (m *metrics) Collect(ch chan<- prometheus.Metric) {
+func (m *Metrics) Collect(ch chan<- prometheus.Metric) {
 	for _, c := range m.collectors {
 		c.Collect(ch)
 	}
 }
 
-func (m *metrics) Close() error {
+func (m *Metrics) Close() error {
 	m.reg.Unregister(m)
 
 	return nil

@@ -13,7 +13,7 @@ import (
 	"github.com/Sn0wo2/derpctl/internal/worker/traffic"
 )
 
-type relayPair struct {
+type RelayPair struct {
 	w      *Worker
 	mu     sync.Mutex
 	closed atomic.Bool
@@ -23,7 +23,7 @@ type relayPair struct {
 func (w *Worker) OpenRelay(nodes [2]key.NodePublic, addrs [2]netip.AddrPort) traffic.Flow {
 	now := time.Now().UTC()
 
-	p := &relayPair{w: w}
+	p := &RelayPair{w: w}
 	for i, node := range nodes {
 		p.legs[i] = &traffic.Session{
 			ID:        rand.Text(),
@@ -43,7 +43,7 @@ func (w *Worker) OpenRelay(nodes [2]key.NodePublic, addrs [2]netip.AddrPort) tra
 	}
 
 	for _, leg := range p.legs {
-		if !w.authorize(leg, leg.Key, now) {
+		if !w.Authorize(leg, leg.Key, now) {
 			w.metrics.relayRejected.Inc()
 
 			return nil
@@ -64,19 +64,19 @@ func (w *Worker) OpenRelay(nodes [2]key.NodePublic, addrs [2]netip.AddrPort) tra
 	return p
 }
 
-func (p *relayPair) Forward(sender, n int) bool {
+func (p *RelayPair) Forward(sender, n int) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	a, b := p.legs[sender], p.legs[1-sender]
-	if p.Closed() {
+	if p.closed.Load() || p.legs[0].Reason.Load() != nil || p.legs[1].Reason.Load() != nil {
 		return false
 	}
 
 	now := time.Now()
 	for _, leg := range p.legs {
 		if expiry := leg.Expiry.Load(); expiry != nil && !now.Before(*expiry) {
-			p.w.kick(leg, "expired")
+			p.w.Kick(leg, "expired")
 
 			return false
 		}
@@ -95,11 +95,11 @@ func (p *relayPair) Forward(sender, n int) bool {
 	return true
 }
 
-func (p *relayPair) Closed() bool {
+func (p *RelayPair) Closed() bool {
 	return p.closed.Load() || p.legs[0].Reason.Load() != nil || p.legs[1].Reason.Load() != nil
 }
 
-func (p *relayPair) Close() {
+func (p *RelayPair) Close() {
 	if !p.closed.CompareAndSwap(false, true) {
 		return
 	}
@@ -123,5 +123,5 @@ func (p *relayPair) Close() {
 	for _, leg := range p.legs {
 		leg.Reason.CompareAndSwap(nil, &reason)
 	}
-	go w.finish(p.legs[:]...)
+	go w.Finish(p.legs[:]...)
 }

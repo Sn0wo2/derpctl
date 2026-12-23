@@ -23,20 +23,20 @@ var registerAdmit = sync.OnceValue(func() error {
 		return fmt.Errorf("http.DefaultTransport is %T, not *http.Transport", http.DefaultTransport)
 	}
 
-	t.RegisterProtocol(admitScheme, admitter{})
+	t.RegisterProtocol(admitScheme, Admitter{})
 
 	return nil
 })
 
 type (
-	admitter struct{}
-	connKey  struct{}
+	Admitter struct{}
+	ConnKey  struct{}
 )
 
-func (admitter) RoundTrip(req *http.Request) (*http.Response, error) {
+func (Admitter) RoundTrip(req *http.Request) (*http.Response, error) {
 	defer func() { _ = req.Body.Close() }()
 
-	admit, ok := req.Context().Value(connKey{}).(func(string) bool)
+	admit, ok := req.Context().Value(ConnKey{}).(func(string) bool)
 	if !ok {
 		return nil, errors.New("admission request without connection")
 	}
@@ -54,11 +54,11 @@ func (admitter) RoundTrip(req *http.Request) (*http.Response, error) {
 	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(body))}, nil
 }
 
-func (w *Worker) admit(c *traffic.Session, nodeKey string) bool {
+func (w *Worker) Admit(c *traffic.Session, nodeKey string) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if !w.authorize(c, nodeKey, time.Now()) {
+	if !w.Authorize(c, nodeKey, time.Now()) {
 		w.metrics.rejected.Inc()
 
 		return false
@@ -70,9 +70,9 @@ func (w *Worker) admit(c *traffic.Session, nodeKey string) bool {
 	return true
 }
 
-func (w *Worker) authorize(c *traffic.Session, nodeKey string, now time.Time) bool {
+func (w *Worker) Authorize(c *traffic.Session, nodeKey string, now time.Time) bool {
 	d, ok := w.devices[nodeKey]
-	if !w.app.Active() || w.ledgerBlocked.Load() || (w.info.AppliedRevision != 0 && (!ok || d.expired(now))) {
+	if !w.app.Active() || w.ledgerBlocked.Load() || (w.info.AppliedRevision != 0 && (!ok || d.Expired(now))) {
 		return false
 	}
 

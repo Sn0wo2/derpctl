@@ -16,10 +16,8 @@ type Stream struct {
 	once                        sync.Once
 	closeErr                    error
 	deadlineMu                  sync.Mutex
-	readDeadline, writeDeadline deadline
+	readDeadline, writeDeadline Deadline
 }
-
-func (c *Stream) NetConn() net.Conn { return c.Conn }
 
 func (c *Stream) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
@@ -28,7 +26,7 @@ func (c *Stream) Read(p []byte) (int, error) {
 	if l := c.Limits.Load(); l != nil {
 		for left := n; left > 0 && err == nil; {
 			size := min(left, maxChunk)
-			err = l.up.wait(c.Context, &c.readDeadline, size)
+			err = l.up.Wait(c.Context, &c.readDeadline, size)
 			left -= size
 		}
 	}
@@ -43,7 +41,7 @@ func (c *Stream) Write(p []byte) (int, error) {
 		size := len(p)
 		if l := c.Limits.Load(); l != nil {
 			size = min(size, maxChunk)
-			if err := l.down.wait(c.Context, &c.writeDeadline, size); err != nil {
+			if err := l.down.Wait(c.Context, &c.writeDeadline, size); err != nil {
 				return total, err
 			}
 		}
@@ -74,8 +72,8 @@ func (c *Stream) SetDeadline(t time.Time) error {
 		return err
 	}
 
-	c.readDeadline.set(t)
-	c.writeDeadline.set(t)
+	c.readDeadline.Set(t)
+	c.writeDeadline.Set(t)
 
 	return nil
 }
@@ -88,7 +86,7 @@ func (c *Stream) SetReadDeadline(t time.Time) error {
 		return err
 	}
 
-	c.readDeadline.set(t)
+	c.readDeadline.Set(t)
 
 	return nil
 }
@@ -101,20 +99,18 @@ func (c *Stream) SetWriteDeadline(t time.Time) error {
 		return err
 	}
 
-	c.writeDeadline.set(t)
+	c.writeDeadline.Set(t)
 
 	return nil
 }
 
 func (c *Stream) Close() error {
-	c.once.Do(c.shutdown)
+	c.once.Do(func() {
+		closed := "closed"
+		c.Reason.CompareAndSwap(nil, &closed)
+		c.Cancel()
+		c.closeErr = c.Conn.Close()
+	})
 
 	return c.closeErr
-}
-
-func (c *Stream) shutdown() {
-	closed := "closed"
-	c.Reason.CompareAndSwap(nil, &closed)
-	c.Cancel()
-	c.closeErr = c.Conn.Close()
 }
