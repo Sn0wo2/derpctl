@@ -5,14 +5,12 @@ import (
 	"time"
 
 	"github.com/Sn0wo2/caelum"
-	"gorm.io/gorm"
-
-	"github.com/Sn0wo2/derpctl/internal/logx"
 	"github.com/Sn0wo2/derpctl/internal/store"
+	"gorm.io/gorm"
 )
 
-func (h *Hub) scheduleLoop(ctx context.Context) error {
-	h.schedule(ctx)
+func (h *Hub) ScheduleLoop(ctx context.Context) error {
+	h.Schedule(ctx)
 
 	tick := time.NewTicker(h.cfg.ScheduleInterval)
 	defer tick.Stop()
@@ -22,33 +20,33 @@ func (h *Hub) scheduleLoop(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-tick.C:
-			h.schedule(ctx)
+			h.Schedule(ctx)
 		}
 	}
 }
 
-func (h *Hub) schedule(ctx context.Context) {
-	h.liveByWorker()
-
+func (h *Hub) Schedule(ctx context.Context) {
+	h.LiveByWorker()
 	db := h.db.WithContext(ctx)
 	now := time.Now().UTC()
 
-	reset, err := resetQuotas(db, now)
+	reset, err := ResetQuotas(db, now)
 	if reset > 0 {
-		logx.Info("quota periods reset", caelum.Int("rows", reset))
+		_ = caelum.Info("quota periods reset", caelum.Int("rows", reset))
+
 		h.Changed()
 	}
 
-	if err != nil {
-		logFailure(ctx, "reset quota periods", err)
+	if err != nil && ctx.Err() == nil {
+		_ = caelum.Error("reset quota periods", caelum.Err(err))
 	}
 
-	if err := h.cleanup(db, now); err != nil {
-		logFailure(ctx, "retention cleanup", err)
+	if err := h.Cleanup(db, now); err != nil && ctx.Err() == nil {
+		_ = caelum.Error("retention cleanup", caelum.Err(err))
 	}
 }
 
-func resetQuotas(db *gorm.DB, now time.Time) (int, error) {
+func ResetQuotas(db *gorm.DB, now time.Time) (int, error) {
 	total := 0
 
 	for _, model := range []any{&store.User{}, &store.Device{}} {
@@ -87,7 +85,7 @@ func resetQuotas(db *gorm.DB, now time.Time) (int, error) {
 	return total, nil
 }
 
-func (h *Hub) cleanup(db *gorm.DB, now time.Time) error {
+func (h *Hub) Cleanup(db *gorm.DB, now time.Time) error {
 	for _, c := range []struct {
 		model     any
 		column    string
