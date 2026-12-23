@@ -3,34 +3,42 @@ package manager
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/Sn0wo2/caelum"
+	"github.com/Sn0wo2/derpctl/internal/hub"
+	"github.com/Sn0wo2/derpctl/internal/manager/api"
+	"github.com/Sn0wo2/derpctl/internal/manager/api/apply"
+	"github.com/Sn0wo2/derpctl/internal/store"
+	"github.com/Sn0wo2/derpctl/internal/utils"
+	"github.com/labstack/echo/v5"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/spf13/pflag"
 	"github.com/veynu/nodus"
 	"gorm.io/gorm"
-
-	"github.com/Sn0wo2/derpctl/internal/control"
-	"github.com/Sn0wo2/derpctl/internal/hub"
-	"github.com/Sn0wo2/derpctl/internal/logx"
-	"github.com/Sn0wo2/derpctl/internal/netx"
-	"github.com/Sn0wo2/derpctl/internal/store"
-	"github.com/Sn0wo2/derpctl/internal/syncer"
 )
 
+const settingAdminToken = "admin_token"
 const (
-	settingAdminToken = "admin_token"
-
-	DefaultListen = "127.0.0.1:8080"
-
+	DefaultListen            = "127.0.0.1:8080"
 	DefaultReadHeaderTimeout = 10 * time.Second
 	DefaultShutdownTimeout   = 5 * time.Second
-	DefaultManualSyncTimeout = 60 * time.Second
 )
+
+type ControlConfig struct {
+	PullInterval   time.Duration
+	RequestTimeout time.Duration
+}
+
+func DefaultControlConfig() ControlConfig {
+	return ControlConfig{PullInterval: 5 * time.Second, RequestTimeout: 30 * time.Second}
+}
 
 type Config struct {
 	Listen            string
@@ -39,36 +47,30 @@ type Config struct {
 	MetricsToken      string
 	ReadHeaderTimeout time.Duration
 	ShutdownTimeout   time.Duration
-	ManualSyncTimeout time.Duration
 	hub.Config
-	Control control.Config
-	Sync    syncer.Config
+	Control ControlConfig
 	Version string
 }
-
 type Manager struct {
 	cfg        Config
 	db         *gorm.DB
 	hub        *hub.Hub
-	syncer     *syncer.Syncer
 	listener   net.Listener
 	adminToken string
 }
 
 func New(cfg Config) *Manager {
-	if cfg.Listen == "" {
-		cfg.Listen = DefaultListen
-	}
-
+	cfg.Listen = cmp.Or(cfg.Listen, DefaultListen)
 	cfg.ReadHeaderTimeout = cmp.Or(max(cfg.ReadHeaderTimeout, 0), DefaultReadHeaderTimeout)
 	cfg.ShutdownTimeout = cmp.Or(max(cfg.ShutdownTimeout, 0), DefaultShutdownTimeout)
-	cfg.ManualSyncTimeout = cmp.Or(max(cfg.ManualSyncTimeout, 0), DefaultManualSyncTimeout)
+	cfg.Control = ControlConfig{
+		PullInterval:   cmp.Or(max(cfg.Control.PullInterval, 0), DefaultControlConfig().PullInterval),
+		RequestTimeout: cmp.Or(max(cfg.Control.RequestTimeout, 0), DefaultControlConfig().RequestTimeout),
+	}
 
 	return &Manager{cfg: cfg}
 }
-
 func (m *Manager) Addr() string { return m.listener.Addr().String() }
-
 func (m *Manager) Enable(app *nodus.Context) error {
 	reg, err := app.Require[*prometheus.Registry]()
 	if err != nil {
@@ -84,88 +86,122 @@ func (m *Manager) Enable(app *nodus.Context) error {
 		return err
 	}
 
-	adminToken, err := resolveAdminToken(db, m.cfg.AdminToken)
-	if err != nil {
-		return err
+	adminToken := m.cfg.AdminToken
+	if adminToken == "" {
+		if adminToken, err = store.GetSetting(db, settingAdminToken); err != nil {
+			return err
+		}
+
+		if adminToken == "" {
+			raw := make([]byte, 24)
+			_, _ = rand.Read(raw)
+
+			adminToken = "dctl_a_" + base64.RawURLEncoding.EncodeToString(raw)
+			if err := store.SetSetting(db, settingAdminToken, adminToken); err != nil {
+				return err
+			}
+
+			_ = caelum.Warn("generated admin token (stored in the settings table)", caelum.String("token", adminToken))
+		}
 	}
 
-	ln, err := netx.Listen(app, m.cfg.Listen)
+	ln, err := (utils.Net{}).Listen(app, m.cfg.Listen)
 	if err != nil {
 		return err
 	}
 
 	m.db, m.listener, m.adminToken = db, ln, adminToken
+
 	m.hub = hub.New(db, reg, m.cfg.Config)
-	m.syncer = syncer.New(db, m.cfg.Sync)
-
-	reg.MustRegister(newSyncCollector(db))
-
 	if err := m.hub.Enable(app); err != nil {
 		return err
 	}
 
-	if err := m.syncer.Enable(app); err != nil {
+	if err := (&Control{db: db, hub: m.hub, cfg: m.cfg.Control, running: map[uint]Runner{}}).Enable(app); err != nil {
 		return err
 	}
 
-	if err := control.New(db, m.hub, m.cfg.Control).Enable(app); err != nil {
-		return err
-	}
+	e := api.New(api.Config{
+		DB: db, Hub: m.hub, Registry: reg, AdminToken: adminToken,
+		MetricsToken: m.cfg.MetricsToken, Version: m.cfg.Version,
+	})
 
-	mux := http.NewServeMux()
-	mux.Handle("/api/v1/", m.apiHandler())
-	mux.Handle("/derpmap/", m.derpmapHandler())
-	mux.Handle("/metrics", m.authorize(promhttp.HandlerFor(reg, promhttp.HandlerOpts{}), m.cfg.MetricsToken))
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
+	return app.Go(func(ctx context.Context) error {
+		_ = caelum.Info("manager listening", caelum.String("addr", m.Addr()))
 
-	srv := &http.Server{
-		Handler:           mux,
-		ReadHeaderTimeout: m.cfg.ReadHeaderTimeout,
-		BaseContext:       func(net.Listener) context.Context { return app },
-	}
+		return (echo.StartConfig{
+			Listener: ln, HideBanner: true, GracefulTimeout: m.cfg.ShutdownTimeout,
+			BeforeServeFunc: func(s *http.Server) error {
+				s.ReadHeaderTimeout = m.cfg.ReadHeaderTimeout
+				s.BaseContext = func(net.Listener) context.Context { return app }
 
-	if err := app.Go(func(ctx context.Context) error {
-		<-ctx.Done()
-
-		shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), m.cfg.ShutdownTimeout)
-		defer cancel()
-
-		if srv.Shutdown(shutdown) != nil {
-			return srv.Close()
-		}
-
-		return nil
-	}); err != nil {
-		return err
-	}
-
-	return app.Go(func(context.Context) error {
-		logx.Info("manager listening", caelum.String("addr", m.Addr()))
-
-		if err := srv.Serve(m.listener); !errors.Is(err, http.ErrServerClosed) {
-			return err
-		}
-
-		return nil
+				return nil
+			},
+		}).Start(ctx, e)
 	})
 }
 
-func resolveAdminToken(db *gorm.DB, configured string) (string, error) {
-	if configured != "" {
-		return configured, nil
+func (m *Manager) EnsureWorker(spec store.Worker) error {
+	spec.Name = strings.TrimSpace(spec.Name)
+
+	err := m.db.Transaction(func(tx *gorm.DB) error {
+		var worker store.Worker
+
+		err := tx.Where("name = ?", spec.Name).Take(&worker).Error
+
+		created := errors.Is(err, gorm.ErrRecordNotFound)
+		switch {
+		case created:
+			worker = spec
+			worker.ID = 0
+		case err != nil:
+			return err
+		default:
+			worker.APIURL, worker.APIToken = spec.APIURL, spec.APIToken
+			worker.HostName, worker.IPv4, worker.IPv6 = spec.HostName, spec.IPv4, spec.IPv6
+			worker.CertName = spec.CertName
+			worker.STUNPort, worker.DERPPort, worker.CanPort80 = spec.STUNPort, spec.DERPPort, spec.CanPort80
+			worker.RelayEnabled, worker.RelayPort = spec.RelayEnabled, spec.RelayPort
+			worker.RelayControlURL, worker.RelayHostname = spec.RelayControlURL, spec.RelayHostname
+			worker.RelayTags, worker.RelayStatic = spec.RelayTags, spec.RelayStatic
+			worker.RegionID = cmp.Or(spec.RegionID, worker.RegionID)
+			worker.RegionCode = cmp.Or(spec.RegionCode, worker.RegionCode)
+			worker.RegionName = cmp.Or(spec.RegionName, worker.RegionName)
+		}
+
+		worker.Enabled = true
+		if err := apply.PrepareWorker(tx, &worker); err != nil {
+			return err
+		}
+
+		if created {
+			return tx.Create(&worker).Error
+		}
+
+		return tx.Model(&worker).Select(apply.WorkerColumns).Updates(&worker).Error
+	})
+	if err != nil {
+		return err
 	}
 
-	token, err := store.GetSetting(db, settingAdminToken)
-	if err != nil || token != "" {
-		return token, err
-	}
+	m.hub.Changed()
 
-	token = randomToken("dctl_a_")
-	if err := store.SetSetting(db, settingAdminToken, token); err != nil {
-		return "", err
-	}
+	return nil
+}
 
-	logx.Warn("generated admin token (stored in the settings table)", caelum.String("token", token))
-
-	return token, nil
+func (c *Config) BindFlags(fs *pflag.FlagSet, db string) {
+	fs.StringVar(&c.Listen, "listen", DefaultListen, "manager listen address, host:port or unix:/path (plain HTTP, put a TLS reverse proxy in front): REST API, DERP map, metrics")
+	fs.StringVar(&c.DB, "db", db, "database DSN, scheme://target (sqlite://path/to/file.db)")
+	fs.StringVar(&c.AdminToken, "admin-token", "", "admin API token (generated and stored on first start when empty)")
+	fs.StringVar(&c.MetricsToken, "metrics-token", "", "extra bearer token accepted on /metrics (the admin token always works)")
+	fs.DurationVar(&c.ReadHeaderTimeout, "manager-read-header-timeout", DefaultReadHeaderTimeout, "maximum time to read manager HTTP request headers")
+	fs.DurationVar(&c.ShutdownTimeout, "manager-shutdown-timeout", DefaultShutdownTimeout, "maximum time for graceful manager HTTP shutdown")
+	fs.DurationVar(&c.HourlyRetention, "retention-hourly", 14*24*time.Hour, "keep hourly traffic buckets this long")
+	fs.DurationVar(&c.DailyRetention, "retention-daily", 730*24*time.Hour, "keep daily traffic buckets this long")
+	fs.DurationVar(&c.SessionRetention, "retention-sessions", 30*24*time.Hour, "keep closed connection sessions this long")
+	fs.DurationVar(&c.ScheduleInterval, "schedule-interval", 30*time.Second, "interval between quota resets and retention cleanup checks")
+	fs.DurationVar(&c.PolicyInterval, "policy-interval", 15*time.Second, "interval between periodic policy recomputations")
+	fs.DurationVar(&c.PolicyDebounce, "policy-debounce", 200*time.Millisecond, "delay to coalesce policy changes before recomputing")
+	fs.DurationVar(&c.Control.PullInterval, "control-pull-interval", 5*time.Second, "interval between control polls of each worker when nothing changed")
+	fs.DurationVar(&c.Control.RequestTimeout, "control-request-timeout", 30*time.Second, "maximum time for each control request to a worker")
 }
