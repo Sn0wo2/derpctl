@@ -1,19 +1,21 @@
 # derpctl
 
-> Run a self-hosted DERP and STUN service for Tailscale or Headscale with per-device access control, quotas and rate limits.
+[![CI](https://github.com/Sn0wo2/derpctl/actions/workflows/ci.yml/badge.svg)](https://github.com/Sn0wo2/derpctl/actions/workflows/ci.yml) [![CodeQL](https://github.com/Sn0wo2/derpctl/actions/workflows/codeql.yml/badge.svg)](https://github.com/Sn0wo2/derpctl/actions/workflows/codeql.yml) [![Release](https://github.com/Sn0wo2/derpctl/actions/workflows/release.yml/badge.svg)](https://github.com/Sn0wo2/derpctl/actions/workflows/release.yml) [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/Sn0wo2/derpctl)
+
+> Self-host DERP and STUN for Tailscale or Headscale with per-device access control, quotas and rate limits.
 
 English | [简体中文](README.zh-CN.md)
 
-## Start a server
+## Quick start
 
-Build with Go 1.27.5 from the repository root. The examples assume the binary is on your PATH. Replace the example hostname with the public DNS name of your server.
+Build from source or run the `ghcr.io/sn0wo2/derpctl` image. Replace the example hostname with the public DNS name of your server.
 
 ```sh
 go build -o derpctl ./cmd/derpctl
 derpctl all-in-one --hostname derp.example.com --data-dir /var/lib/derpctl
 ```
 
-This starts the manager and one worker. Save the admin token logged on first start or set it with `--admin-token`. Every flag accepts a `DERPCTL_` environment variable in uppercase with hyphens replaced by underscores. Explicit flags take precedence.
+This runs the manager and one worker in a single process. Save the admin token logged on first start or set `--admin-token`. Every flag reads a `DERPCTL_` environment variable in uppercase with hyphens replaced by underscores; explicit flags win.
 
 | Service | Default listener | Exposure |
 |---|---|---|
@@ -24,7 +26,7 @@ This starts the manager and one worker. Save the admin token logged on first sta
 
 ## Reverse proxy
 
-derpctl serves plain HTTP. Terminate TLS at the proxy. A minimal Caddy configuration follows.
+derpctl serves plain HTTP; terminate TLS at the proxy.
 
 ```caddyfile
 derp.example.com {
@@ -32,28 +34,26 @@ derp.example.com {
 }
 ```
 
-For nginx, use `proxy_http_version 1.1`, forward `Upgrade` and `Connection` for DERP and WebSocket connections, and raise `proxy_read_timeout` above 60 seconds. Idle clients may send only one keepalive per minute. The proxy can accept HTTP/2 or HTTP/3 externally. DERP uses HTTP/1.1 Upgrade. Set `X-Forwarded-For` at the trusted proxy. derpctl records the last entry.
+For nginx, use `proxy_http_version 1.1`, forward `Upgrade` and `Connection`, and set `proxy_read_timeout` above 60 seconds. Set `X-Forwarded-For` at the trusted proxy; derpctl records the last entry. `--listen`, `--derp-listen` and worker `--api-url` also accept `unix:/path/to.sock`.
 
-`--listen`, `--derp-listen` and worker `--api-url` accept `unix:/path/to.sock` on the same host. For Caddy use `reverse_proxy unix//path/to.sock`. Allow socket access through a shared group and an appropriate umask such as `UMask=0007`.
+## Clients
 
-## Register clients
-
-In another shell, set `DERPCTL_ADMIN_TOKEN` to the saved token. Set `DERPCTL_MANAGER` if the manager is outside `http://127.0.0.1:8080`. Register devices manually or sync them from Tailscale or Headscale. For manual registration, use the returned user ID and set `NODE_KEY` to the device's `nodekey:` value from `tailscale status --json`.
+Set `DERPCTL_ADMIN_TOKEN` to the saved token and `DERPCTL_MANAGER` if the manager is not at `http://127.0.0.1:8080`. Manual registration needs the user ID and the device's `nodekey:` value from `tailscale status --json`.
 
 ```sh
 derpctl users create --name alice --quota-bytes 100000000000 --quota-reset monthly --quota-reset-day 1
 derpctl devices create --user "$USER_ID" --name laptop --node-key "$NODE_KEY"
 ```
 
-For Headscale sync, set `HS_API_KEY` to the API key. Sync deactivates removed, unauthorized or expired devices while retaining history, local bans, limits and notes.
+Headscale sync deactivates removed, unauthorized or expired devices while keeping history, bans, limits and notes.
 
 ```sh
 derpctl sources create --name hs --type headscale --base-url https://hs.example.com --api-key "$HS_API_KEY" --enabled
 ```
 
-## Publish the DERP map
+## DERP map
 
-The Tailscale map omits default regions by default. To keep Tailscale's servers available during rollout, run `derpctl settings set --omit-default-regions=false` before exporting.
+Maps omit default regions by default; run `derpctl settings set --omit-default-regions=false` before exporting to keep Tailscale's servers.
 
 | Control plane | Configuration |
 |---|---|
@@ -61,26 +61,15 @@ The Tailscale map omits default regions by default. To keep Tailscale's servers 
 | Headscale `derp.urls` | Add `https://manager.example.com/derpmap/headscale.json`. Remove the default URL to drop default regions |
 | Headscale `derp.paths` | Save `/derpmap/headscale.yaml` locally and list its path |
 
-Map endpoints are public by default. To restrict them, run `derpctl settings set --derpmap-token "$MAP_TOKEN"` and append `?token=` followed by the URL-encoded token to each map URL.
-
-For a self-signed or private CA certificate, pin the proxy leaf certificate in the map using the worker ID.
+Map endpoints are public by default. Set `--derpmap-token` and append `?token=` with the URL-encoded token to each map URL. For a private CA, pin the leaf certificate with the worker ID:
 
 ```sh
-HASH=$(openssl x509 -in cert.pem -outform DER | sha256sum | cut -d' ' -f1)
-derpctl workers update "$WORKER_ID" --cert-name "sha256-raw:$HASH"
+derpctl workers update "$WORKER_ID" --cert-name "sha256-raw:$(openssl x509 -in cert.pem -outform DER | sha256sum | cut -d' ' -f1)"
 ```
 
-## Configure the UDP peer relay and ACL
+## Peer relay
 
-A tailnet is the private network of devices and users managed by one control plane. Only the optional [peer relay](https://tailscale.com/kb/1591/peer-relays) needs to join it. When clients cannot connect directly they can use an authorized UDP relay, with DERP as fallback.
-
-### Grant relay access
-
-A tailnet administrator must configure policy. derpctl uses an auth key to register the embedded node and requests tags. It does not edit policy. Publishing a DERP map does not grant peer relay access.
-
-1. In Tailscale's access controls, merge the following entries into the existing `tagOwners` and `grants`. Preserve other entries. This example lets administrators assign the tag and member-owned devices use the relay.
-2. Include both peer identities in `src`. Add specific client tags for tagged devices or narrow the source to an existing group. Keep separate access rules for the actual services the clients need.
-3. Review all `acls` and `grants` before saving. Any matching allow rule adds access. Replace broad rules such as `*` to `*:*` with the intended client permissions. Check that no source covering `tag:relay` can reach protected devices or advertised subnets.
+Only the optional [peer relay](https://tailscale.com/kb/1591/peer-relays) joins the tailnet. A tailnet administrator must grant access; derpctl registers the node with an auth key but does not edit policy, and publishing a DERP map grants nothing. Merge into existing `tagOwners` and `grants`, preserving other entries:
 
 ```json
 {
@@ -99,13 +88,9 @@ A tailnet administrator must configure policy. derpctl uses an auth key to regis
 }
 ```
 
-The app grant allows relay allocation without granting IP access to services on the relay. The control plane handles the corresponding `tailscale.com/cap/relay-target` capability. A host firewall or network isolation must separately restrict the worker's access to its physical LAN.
+The app grant allows relay allocation only; restrict the worker's access to protected hosts, subnets and its physical LAN separately. Review existing `acls` and `grants`: any matching rule adds access, so ensure no source covering `tag:relay` reaches them. Check that your Headscale version supports peer relay capabilities.
 
-For Headscale, verify that your version supports peer relay capabilities and use its supported policy syntax. Setting the control URL alone cannot provide missing control-plane support.
-
-### Start and verify
-
-Create an auth key authorized for `tag:relay` and set `DERPCTL_RELAY_AUTH_KEY` in the service environment for first registration. Restart the all-in-one process with the same data directory and a persistent relay state directory.
+Create an auth key for `tag:relay`, set `DERPCTL_RELAY_AUTH_KEY` for first registration, and restart with:
 
 ```sh
 derpctl all-in-one --hostname derp.example.com --data-dir /var/lib/derpctl \
@@ -113,14 +98,11 @@ derpctl all-in-one --hostname derp.example.com --data-dir /var/lib/derpctl \
   --relay-state-dir /var/lib/derpctl/worker/relay
 ```
 
-- Keep `--relay-state-dir` on subsequent starts so you can remove the auth key. The default is `relay` under the worker data directory. Build with `-tags ts_omit_logtail` to disable log uploads from the embedded node.
-- For Tailscale, leave `--relay-control-url` unset. For Headscale, add `--relay-control-url https://hs.example.com`. Behind NAT, forward UDP 40000 and advertise the public address with `--relay-static-endpoint 203.0.113.10:40000`, replacing the example IP.
-- Confirm the node has `tag:relay`. Check policy for denied access from that tag to a protected host and subnet. Both clients must resolve uniquely to node keys visible to the relay and pass derpctl admission.
-- Send traffic between two authorized clients without a direct path. Check `derpctl stats --protocol relay` after accounting updates. Compare with `derpctl stats --protocol derp`. A direct connection can leave both counters unchanged.
+Keep `--relay-state-dir` on later starts to remove the key. Use `--relay-control-url https://hs.example.com` for Headscale, and behind NAT forward UDP 40000 with `--relay-static-endpoint 203.0.113.10:40000`. Verify with `derpctl stats --protocol relay` against `--protocol derp`.
 
-## Separate manager and workers
+## Separate deployments
 
-Run these commands on their respective hosts. Generate a shared `WORKER_TOKEN` with `openssl rand -hex 24`. Use one worker per region with a unique region ID of at least 900. Workers do not mesh.
+Generate a shared `WORKER_TOKEN` with `openssl rand -hex 24`. Run one worker per region with a unique region ID of at least 900; workers do not mesh.
 
 ```sh
 derpctl manager --db sqlite:///var/lib/derpctl/derpctl.db
@@ -130,20 +112,24 @@ derpctl manager --db sqlite:///var/lib/derpctl/derpctl.db
 derpctl worker --api-token "$WORKER_TOKEN" --stun-listen :3478 --data-dir /var/lib/derpctl-worker
 ```
 
-From an authenticated admin shell, register the worker. The manager connects to its API to fetch traffic records and push policy. For UDP relay, add `--relay` and the state directory to the worker process, supply the initial key there, and configure `--relay --relay-port 40000 --relay-tags tag:relay` on the manager's worker record too.
+Register the worker from an authenticated admin shell. The manager connects to its API for traffic records and policy pushes.
 
 ```sh
 derpctl workers create --name fra1 --region-id 901 --hostname derp.example.com \
   --api-url https://derp.example.com --api-token "$WORKER_TOKEN" --enabled
 ```
 
-**A worker that has never received policy admits every node key without limits.** Restrict exposure until the first push. Without a worker token or registered API URL, the manager cannot push policy. During an outage the worker keeps enforcing its last policy.
+For UDP relay, add `--relay` and `--relay-state-dir` to the worker and configure `--relay --relay-port 40000 --relay-tags tag:relay` on its worker record.
+
+**A worker that has never received policy admits every node key without limits.** Restrict exposure until the first push. Without a worker token or registered API URL, the manager cannot push policy; during an outage the worker keeps its last policy.
 
 ## Admission and accounting
 
-- Managed workers admit active devices whose device and user records are unbanned, unexpired and within quota. The earlier expiry applies. Device upload and download limits override user limits independently, otherwise traffic is unlimited.
-- `derpctl groups set-workers "$GROUP_ID" --worker "$WORKER_ID"` replaces the group's worker list. Repeat `--worker` for multiple workers. A worker with grants admits only eligible members of granted groups. Removing its last grant opens it to all otherwise eligible devices.
-- `ban` blocks access and disconnects clients. `kick` drops current connections once. `reset-quota` clears current usage. Daily, weekly and monthly periods follow UTC.
-- DERP counts stream bytes including framing and keepalives. Peer relay counts admitted UDP payload bytes including Geneve framing. Bind messages and packets dropped by rate limits are excluded. Traffic from A to B counts as upload for A and download for B.
-- The worker retains records locally until acknowledged. The manager applies each record once. A hard worker crash can lose up to one `--flush-interval` of open connection usage.
-- Manager `/metrics` accepts the admin token or `--metrics-token`. Worker `/worker/v1/*`, `/metrics` and `/debug/clients` share the DERP listener and require the configured `--api-token` as a bearer token. Run `derpctl --help` for available commands.
+- Managed workers admit active devices with unbanned, unexpired device and user records within quota; the earlier expiry applies. Device rate limits override user limits; otherwise traffic is unlimited.
+- `groups set-workers` replaces a group's worker list; repeat `--worker` for multiple workers. A worker with grants admits only eligible members of granted groups, and removing its last grant opens it to all otherwise eligible devices.
+- `ban` blocks access and disconnects clients, `kick` drops current connections, and `reset-quota` clears usage. Periods follow UTC.
+- DERP counts stream bytes including framing and keepalives; peer relay counts admitted UDP payload including Geneve framing. Bind messages and rate-limited drops are excluded; traffic from A to B counts as upload for A and download for B.
+- The worker buffers records until acknowledged; the manager applies each once, and a hard crash can lose up to one `--flush-interval` of usage.
+- Manager `/metrics` accepts the admin token or `--metrics-token`. Worker `/worker/v1/*`, `/metrics` and `/debug/clients` require `--api-token` as a bearer token on the DERP listener.
+
+Run `derpctl --help` for all commands.
