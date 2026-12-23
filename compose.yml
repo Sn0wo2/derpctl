@@ -3,3 +3,26 @@ name: derpctl
 services:
   app:
     image: ghcr.io/sn0wo2/derpctl:${TAG:-latest}
+    container_name: derpctl
+    restart: unless-stopped
+    user: "0:0"
+    command:
+      - all-in-one
+      - --hostname=${DERP_HOSTNAME}
+      - --data-dir=/data
+      - --listen=0.0.0.0:8080
+      - --derp-listen=0.0.0.0:8081
+      - --derp-port=443
+      - --stun-listen=:3478
+      - --relay-config=/etc/derpctl/relays.json
+    environment:
+      DERPCTL_MANAGER_ADMIN_TOKEN: ${ADMIN_TOKEN}
+    volumes:
+      - ./derpctl-data:/data
+      - ./relays.json:/etc/derpctl/relays.json:ro,Z
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8081:8081"
+      - "3478:3478/udp"
+      - "40000:40000/udp"
+      - "40001:40001/udp"

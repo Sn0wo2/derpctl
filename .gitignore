@@ -37,6 +37,9 @@ go.work.sum
 .env.*
 !.env.example
 
+# Compose relay config (contains auth keys)
+/relays.json
+
 # Data directories
 /derpctl-data/
 /derpctl-worker/
