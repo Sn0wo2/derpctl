@@ -17,7 +17,7 @@ builds:
       - -trimpath
     ldflags:
       - -s -w
-      - -X github.com/Sn0wo2/derpctl/internal/cli.version={{ .Version }}
+      - -X main.version={{ .Version }}
 
 archives:
   - format_overrides:
