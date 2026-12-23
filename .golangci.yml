@@ -75,10 +75,9 @@ linters:
     - zerologlint
 
   exclusions:
+    paths:
+      - third_party
     rules:
-      - path: internal/worker/peer/
-        linters:
-          - funcorder
       - linters:
           - contextcheck
         text: "should pass the context parameter"
@@ -95,3 +94,6 @@ formatters:
   enable:
     - gofumpt
     - goimports
+  exclusions:
+    paths:
+      - third_party
