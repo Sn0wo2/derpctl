@@ -22,7 +22,7 @@ derpctl all-in-one --hostname derp.example.com --data-dir /var/lib/derpctl
 | Manager API | `127.0.0.1:8080` | 仅供内部管理, 按需公开地图接口 |
 | DERP | `127.0.0.1:8081` | 通过 HTTPS 代理开放 TCP 443, 其他公网端口用 `--derp-port` 声明 |
 | STUN | `:3478` | 直接放行 UDP |
-| 可选的 Peer Relay | 随机 UDP 端口 | 用 `--relay-port` 固定端口并直接放行 UDP |
+| 可选的 Peer Relay | 每个中继随机 UDP 端口 | 设置 `--relay-config` 并放行各自的 UDP 端口 |
 
 ## 反向代理
 
@@ -98,15 +98,36 @@ derpctl workers update "$WORKER_ID" --cert-name "sha256-raw:$(openssl x509 -in c
 
 这条应用授权只允许申请中继端点; 中继宿主机对受保护主机, 子网和物理局域网的访问需另行限制. 检查已有的 `acls` 和 `grants`: 所有匹配的规则都会叠加, 确认没有覆盖 `tag:relay` 的来源能访问它们. Headscale 需确认版本支持 Peer Relay 能力
 
-创建允许使用 `tag:relay` 的 Auth Key, 首次注册时设置 `DERPCTL_WORKER_RELAY_AUTH_KEY`, 然后重启:
+一个中继节点只属于一个 Tailnet. 一个 Worker 可以运行多个中继: `--relay-config` 中每项用自己的 Auth Key 加入一个 Tailnet, 所以一套 derpctl 可以为多个互相隔离的 Tailnet 分别提供中继. 在每个 Tailnet 创建允许 `tag:relay` 的 Auth Key, 然后写一个 JSON 数组 (权限 0600, 内含密钥):
+
+```json
+[
+  {
+    "name": "tailnet-a",
+    "auth_key": "tskey-auth-...",
+    "hostname": "derp-a-relay",
+    "port": 40000,
+    "tags": ["tag:relay"],
+    "static_endpoints": ["203.0.113.10:40000"]
+  },
+  {
+    "name": "tailnet-b",
+    "auth_key": "tskey-auth-...",
+    "hostname": "derp-b-relay",
+    "port": 40001,
+    "tags": ["tag:relay"]
+  }
+]
+```
+
+启动时传给 Worker 或 `all-in-one`:
 
 ```sh
 derpctl all-in-one --hostname derp.example.com --data-dir /var/lib/derpctl \
-  --relay --relay-port 40000 --relay-tags tag:relay \
-  --relay-state-dir /var/lib/derpctl/worker/relay
+  --relay-config /etc/derpctl/relays.json
 ```
 
-后续启动保留 `--relay-state-dir` 即可移除 Auth Key. 使用 Headscale 时设置 `--relay-control-url https://hs.example.com`; 位于 NAT 后时转发 UDP 40000, 并用 `--relay-static-endpoint 203.0.113.10:40000` 声明公网地址. 用 `derpctl stats --protocol relay` 对照 `--protocol derp` 验证
+每个中继的状态存放在 Worker 数据目录下的 `relay/<name>` (`all-in-one` 下为 `worker/relay/<name>`), 且各自的 `port` 必须不同. 修改文件后重启 Worker; 首次注册成功后删除 `auth_key` 并保留状态目录. Headscale 用 `control_url` 指定 `https://hs.example.com`. 位于 NAT 后时转发配置的 UDP 端口, 并在 `static_endpoints` 写入公网地址. 用 `derpctl stats --protocol relay` 对照 `--protocol derp` 验证
 
 ## 分离部署
 
@@ -127,7 +148,7 @@ derpctl workers create --name fra1 --region-id 901 --hostname derp.example.com \
   --api-url https://derp.example.com --api-token "$WORKER_TOKEN" --enabled
 ```
 
-如需 UDP 中继, 在 Worker 进程上添加 `--relay` 和 `--relay-state-dir`, 并在它的 Worker 记录上配置 `--relay --relay-port 40000 --relay-tags tag:relay`
+如需 UDP 中继, 在 Worker 进程上添加 `--relay-config /etc/derpctl/relays.json`; 中继配置只保存在 Worker 本地, 不属于它的 Manager 记录
 
 **从未收到策略的 Worker 允许任意节点公钥接入, 且不限流量或速率.** 首次推送前限制公网访问. 缺少 Worker 令牌或登记的 API 地址时, Manager 无法推送策略; Manager 离线期间 Worker 继续执行上次策略
 

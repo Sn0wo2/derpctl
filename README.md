@@ -22,7 +22,7 @@ This runs the manager and one worker in a single process. Save the admin token l
 | Manager API | `127.0.0.1:8080` | Keep private. Publish map paths as needed |
 | DERP | `127.0.0.1:8081` | Proxy HTTPS on TCP 443. Set `--derp-port` to advertise another port |
 | STUN | `:3478` | Allow UDP directly |
-| Optional peer relay | Random UDP port | Set `--relay-port` and allow that UDP port directly |
+| Optional peer relay | Random UDP port per relay | Set `--relay-config` and allow each relay's UDP port |
 
 ## Reverse proxy
 
@@ -98,15 +98,36 @@ Only the optional [peer relay](https://tailscale.com/kb/1591/peer-relays) joins 
 
 The app grant allows relay allocation only; restrict the worker's access to protected hosts, subnets and its physical LAN separately. Review existing `acls` and `grants`: any matching rule adds access, so ensure no source covering `tag:relay` reaches them. Check that your Headscale version supports peer relay capabilities.
 
-Create an auth key for `tag:relay`, set `DERPCTL_WORKER_RELAY_AUTH_KEY` for first registration, and restart with:
+A relay node belongs to exactly one tailnet. A worker can run several of them: each entry in `--relay-config` joins one tailnet with its own auth key, so a single derpctl instance can give several isolated tailnets their own relay. Create an auth key for `tag:relay` in each tailnet, then write a JSON array (mode 0600; it contains keys):
+
+```json
+[
+  {
+    "name": "tailnet-a",
+    "auth_key": "tskey-auth-...",
+    "hostname": "derp-a-relay",
+    "port": 40000,
+    "tags": ["tag:relay"],
+    "static_endpoints": ["203.0.113.10:40000"]
+  },
+  {
+    "name": "tailnet-b",
+    "auth_key": "tskey-auth-...",
+    "hostname": "derp-b-relay",
+    "port": 40001,
+    "tags": ["tag:relay"]
+  }
+]
+```
+
+Pass it to the worker or to `all-in-one`:
 
 ```sh
 derpctl all-in-one --hostname derp.example.com --data-dir /var/lib/derpctl \
-  --relay --relay-port 40000 --relay-tags tag:relay \
-  --relay-state-dir /var/lib/derpctl/worker/relay
+  --relay-config /etc/derpctl/relays.json
 ```
 
-Keep `--relay-state-dir` on later starts to remove the key. Use `--relay-control-url https://hs.example.com` for Headscale, and behind NAT forward UDP 40000 with `--relay-static-endpoint 203.0.113.10:40000`. Verify with `derpctl stats --protocol relay` against `--protocol derp`.
+Each relay keeps its state under the worker's data directory at `relay/<name>` (`worker/relay/<name>` under `all-in-one`) and must use a distinct `port`. Restart the worker after editing the file; after the first registration remove `auth_key` and keep the state. Set `control_url` for Headscale (`https://hs.example.com`). Behind NAT, forward the configured UDP port and list the public address in `static_endpoints`. Verify with `derpctl stats --protocol relay` against `--protocol derp`.
 
 ## Separate deployments
 
@@ -127,7 +148,7 @@ derpctl workers create --name fra1 --region-id 901 --hostname derp.example.com \
   --api-url https://derp.example.com --api-token "$WORKER_TOKEN" --enabled
 ```
 
-For UDP relay, add `--relay` and `--relay-state-dir` to the worker and configure `--relay --relay-port 40000 --relay-tags tag:relay` on its worker record.
+For UDP relay, add `--relay-config /etc/derpctl/relays.json` to the worker; relay configuration stays on the worker and is not part of its manager record.
 
 **A worker that has never received policy admits every node key without limits.** Restrict exposure until the first push. Without a worker token or registered API URL, the manager cannot push policy; during an outage the worker keeps its last policy.
 
