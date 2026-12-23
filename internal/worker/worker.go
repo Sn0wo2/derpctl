@@ -33,14 +33,7 @@ type Config struct {
 	Listen                       string
 	APIToken                     string
 	STUNListen                   string
-	RelayPort                    uint16
-	RelayAuthKey                 string
-	RelayControlURL              string
-	RelayHostname                string
-	RelayStateDir                string
-	RelayTags                    []string
-	RelayStaticEndpoints         []string
-	RelayEnabled                 bool
+	RelayConfigPath              string
 	FlushInterval, SweepInterval time.Duration
 	TCPWriteTimeout              time.Duration
 	ReadHeaderTimeout            time.Duration
@@ -62,7 +55,7 @@ type Worker struct {
 	ledger        *Ledger
 	metrics       *Metrics
 	stun          *stunserver.STUNServer
-	relay         *RelaySupervisor
+	relays        []RelayConfig
 	listener      net.Listener
 	policyPath    string
 	flushMu       sync.Mutex
@@ -83,8 +76,14 @@ func New(cfg Config) (*Worker, error) {
 		return nil, err
 	}
 
+	relays, err := loadRelays(cfg)
+	if err != nil {
+		return nil, err
+	}
+
 	return &Worker{
 		cfg:        cfg,
+		relays:     relays,
 		policyPath: filepath.Join(cfg.DataDir, "policy.json"),
 		conns:      map[string]*traffic.Session{},
 		info:       wire.WorkerInfo{Version: cfg.Version, BootID: rand.Text(), StartedAt: time.Now().UTC()},
@@ -134,12 +133,6 @@ func (w *Worker) Enable(app *nodus.Context) error {
 	w.derp.SetVerifyClientURLFailOpen(false)
 	w.derp.SetTCPWriteTimeout(w.cfg.TCPWriteTimeout)
 
-	if w.cfg.RelayEnabled {
-		if w.relay, err = NewRelaySupervisor(w); err != nil {
-			return err
-		}
-	}
-
 	w.Restore()
 
 	if w.listener, err = (utils.Net{}).Listen(app, w.cfg.Listen); err != nil {
@@ -187,8 +180,12 @@ func (w *Worker) Enable(app *nodus.Context) error {
 		}
 	}
 
-	if w.relay != nil {
-		if err := w.relay.Enable(app); err != nil {
+	for _, rc := range w.relays {
+		if err := app.Go(func(ctx context.Context) error {
+			w.serveRelay(ctx, rc)
+
+			return nil
+		}); err != nil {
 			return err
 		}
 	}
@@ -263,14 +260,7 @@ func (c *Config) Normalize() (Config, error) {
 
 func (c *Config) BindServeFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&c.STUNListen, "stun-listen", ":3478", "STUN UDP listen address (empty disables STUN)")
-	fs.BoolVar(&c.RelayEnabled, "relay", false, "enable peer relay support; the manager decides whether this worker runs one")
-	fs.Uint16Var(&c.RelayPort, "relay-port", 0, "peer relay UDP port (0 picks a random port)")
-	fs.StringVar(&c.RelayAuthKey, "relay-auth-key", "", "auth key used to join the tailnet or Headscale as the relay node")
-	fs.StringVar(&c.RelayControlURL, "relay-control-url", "", "control server URL, e.g. https://hs.example.com for Headscale (empty = Tailscale)")
-	fs.StringVar(&c.RelayHostname, "relay-hostname", "", "node name of the relay in the tailnet")
-	fs.StringVar(&c.RelayStateDir, "relay-state-dir", "", "relay node state directory (default <data-dir>/relay)")
-	fs.StringSliceVar(&c.RelayTags, "relay-tags", nil, "tags advertised by the relay node, e.g. tag:relay")
-	fs.StringSliceVar(&c.RelayStaticEndpoints, "relay-static-endpoint", nil, "public ip:port advertised as a relay candidate (repeatable)")
+	fs.StringVar(&c.RelayConfigPath, "relay-config", "", "JSON file listing peer relay nodes to run; each relay joins its own tailnet")
 	fs.DurationVar(&c.FlushInterval, "flush-interval", 2*time.Second, "how often per-connection traffic deltas are persisted to the local ledger")
 	fs.DurationVar(&c.SweepInterval, "worker-sweep-interval", time.Second, "how often the worker disconnects devices with expired policy")
 	fs.DurationVar(&c.TCPWriteTimeout, "tcp-write-timeout", 2*time.Second, "DERP TCP write timeout")

@@ -100,10 +100,6 @@ func (w *Worker) Apply(p wire.Policy) {
 
 	w.metrics.policyRevision.Set(float64(p.Revision))
 	w.metrics.policyDevices.Set(float64(len(devices)))
-
-	if w.relay != nil {
-		w.relay.Update(p.Relay)
-	}
 }
 
 func (w *Worker) Update(p wire.Policy) error {

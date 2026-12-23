@@ -172,10 +172,7 @@ func main() {
 			awcfg.DataDir = filepath.Join(dataDir, "worker")
 			awcfg.APIToken = "dctl_w_" + rand.Text()
 			spec.Name, spec.Enabled = "local", true
-			spec.RelayEnabled, spec.RelayPort = awcfg.RelayEnabled, int(awcfg.RelayPort)
-			spec.RelayControlURL, spec.RelayHostname = awcfg.RelayControlURL, awcfg.RelayHostname
 
-			spec.RelayTags, spec.RelayStatic = awcfg.RelayTags, awcfg.RelayStaticEndpoints
 			if !cmd.Flags().Changed("stun-port") {
 				if awcfg.STUNListen == "" {
 					spec.STUNPort = -1
