@@ -15,7 +15,7 @@ go build -o derpctl ./cmd/derpctl
 derpctl all-in-one --hostname derp.example.com --data-dir /var/lib/derpctl
 ```
 
-这条命令在同一进程中运行 Manager 和一个 Worker. 保存首次启动时日志中的管理员令牌, 或用 `--admin-token` 指定. 所有参数都支持 `DERPCTL_` 前缀的环境变量 (参数名大写, 连字符换下划线), 显式参数优先
+这条命令在同一进程中运行 Manager 和一个 Worker. 保存首次启动时日志中的管理员令牌, 或用 `--admin-token` 或 `DERPCTL_MANAGER_ADMIN_TOKEN` 指定. Manager 参数读取 `DERPCTL_MANAGER_*`, Worker 参数读取 `DERPCTL_WORKER_*`, CLI 客户端参数读取 `DERPCTL_CLIENT_*`, 全局日志参数读取 `DERPCTL_LOG_*` (参数名大写, 连字符换下划线), 显式参数优先
 
 | 服务 | 默认监听地址 | 对外开放方式 |
 |---|---|---|
@@ -38,18 +38,26 @@ derp.example.com {
 
 ## 客户端
 
-将保存的令牌写入 `DERPCTL_ADMIN_TOKEN`; Manager 不在 `http://127.0.0.1:8080` 时再设置 `DERPCTL_MANAGER`. 手动登记需要用户 ID 和 `tailscale status --json` 中设备的 `nodekey:` 值
+将保存的令牌写入 `DERPCTL_CLIENT_ADMIN_TOKEN`; Manager 不在 `http://127.0.0.1:8080` 时再设置 `DERPCTL_CLIENT_MANAGER`. 手动登记需要用户 ID 和 `tailscale status --json` 中设备的 `nodekey:` 值
 
 ```sh
 derpctl users create --name alice --quota-bytes 100000000000 --quota-reset monthly --quota-reset-day 1
 derpctl devices create --user "$USER_ID" --name laptop --node-key "$NODE_KEY"
 ```
 
-Headscale 同步会停用已删除, 未授权或已过期的设备, 保留历史记录, 封禁, 限额和备注
+把控制面的节点列表推送到 `POST /v1/devices/sync` (cron, CI 或脚本均可). 设备按用户名和 `nodekey:` 匹配; 开启 `deactivate_missing` 后, 同一 `source` 下未出现在列表中的设备会被停用而不是删除, 历史记录, 封禁, 限额和备注保持不变. Headscale 示例:
 
 ```sh
-derpctl sources create --name hs --type headscale --base-url https://hs.example.com --api-key "$HS_API_KEY" --enabled
+curl -fsS -H "Authorization: Bearer $HS_API_KEY" https://hs.example.com/api/v1/node |
+  jq -c '{source: "headscale", deactivate_missing: true,
+          devices: [.nodes[]
+            | select(.expiry == null or (.expiry | startswith("0001")) or .expiry > (now | todate))
+            | {user: .user.name, node_key: .nodeKey, name: .givenName}]}' |
+  curl -fsS -H "Authorization: Bearer $DERPCTL_CLIENT_ADMIN_TOKEN" -H "Content-Type: application/json" \
+    --data-binary @- http://127.0.0.1:8080/v1/devices/sync
 ```
+
+命令行也可从文件同步, 每行 `用户 nodekey [名称]`: `derpctl devices sync --source headscale --deactivate-missing nodes.txt`.
 
 ## DERP 地图
 
@@ -90,7 +98,7 @@ derpctl workers update "$WORKER_ID" --cert-name "sha256-raw:$(openssl x509 -in c
 
 这条应用授权只允许申请中继端点; 中继宿主机对受保护主机, 子网和物理局域网的访问需另行限制. 检查已有的 `acls` 和 `grants`: 所有匹配的规则都会叠加, 确认没有覆盖 `tag:relay` 的来源能访问它们. Headscale 需确认版本支持 Peer Relay 能力
 
-创建允许使用 `tag:relay` 的 Auth Key, 首次注册时设置 `DERPCTL_RELAY_AUTH_KEY`, 然后重启:
+创建允许使用 `tag:relay` 的 Auth Key, 首次注册时设置 `DERPCTL_WORKER_RELAY_AUTH_KEY`, 然后重启:
 
 ```sh
 derpctl all-in-one --hostname derp.example.com --data-dir /var/lib/derpctl \

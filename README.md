@@ -15,7 +15,7 @@ go build -o derpctl ./cmd/derpctl
 derpctl all-in-one --hostname derp.example.com --data-dir /var/lib/derpctl
 ```
 
-This runs the manager and one worker in a single process. Save the admin token logged on first start or set `--admin-token`. Every flag reads a `DERPCTL_` environment variable in uppercase with hyphens replaced by underscores; explicit flags win.
+This runs the manager and one worker in a single process. Save the admin token logged on first start, or set `--admin-token` or `DERPCTL_MANAGER_ADMIN_TOKEN`. Manager flags read `DERPCTL_MANAGER_*`, worker flags `DERPCTL_WORKER_*`, CLI client flags `DERPCTL_CLIENT_*` and global log flags `DERPCTL_LOG_*`, each name in uppercase with hyphens replaced by underscores; explicit flags win.
 
 | Service | Default listener | Exposure |
 |---|---|---|
@@ -38,18 +38,26 @@ For nginx, use `proxy_http_version 1.1`, forward `Upgrade` and `Connection`, and
 
 ## Clients
 
-Set `DERPCTL_ADMIN_TOKEN` to the saved token and `DERPCTL_MANAGER` if the manager is not at `http://127.0.0.1:8080`. Manual registration needs the user ID and the device's `nodekey:` value from `tailscale status --json`.
+Set `DERPCTL_CLIENT_ADMIN_TOKEN` to the saved token and `DERPCTL_CLIENT_MANAGER` if the manager is not at `http://127.0.0.1:8080`. Manual registration needs the user ID and the device's `nodekey:` value from `tailscale status --json`.
 
 ```sh
 derpctl users create --name alice --quota-bytes 100000000000 --quota-reset monthly --quota-reset-day 1
 derpctl devices create --user "$USER_ID" --name laptop --node-key "$NODE_KEY"
 ```
 
-Headscale sync deactivates removed, unauthorized or expired devices while keeping history, bans, limits and notes.
+Push your control plane's node list to `POST /v1/devices/sync` from your own automation (cron, CI or a script). Devices are matched by user name and `nodekey:`; with `deactivate_missing` devices of the same `source` that are absent from the payload are deactivated, never deleted, keeping history, bans, limits and notes. For Headscale:
 
 ```sh
-derpctl sources create --name hs --type headscale --base-url https://hs.example.com --api-key "$HS_API_KEY" --enabled
+curl -fsS -H "Authorization: Bearer $HS_API_KEY" https://hs.example.com/api/v1/node |
+  jq -c '{source: "headscale", deactivate_missing: true,
+          devices: [.nodes[]
+            | select(.expiry == null or (.expiry | startswith("0001")) or .expiry > (now | todate))
+            | {user: .user.name, node_key: .nodeKey, name: .givenName}]}' |
+  curl -fsS -H "Authorization: Bearer $DERPCTL_CLIENT_ADMIN_TOKEN" -H "Content-Type: application/json" \
+    --data-binary @- http://127.0.0.1:8080/v1/devices/sync
 ```
+
+The CLI takes one `user nodekey [name]` per line: `derpctl devices sync --source headscale --deactivate-missing nodes.txt`.
 
 ## DERP map
 
@@ -90,7 +98,7 @@ Only the optional [peer relay](https://tailscale.com/kb/1591/peer-relays) joins 
 
 The app grant allows relay allocation only; restrict the worker's access to protected hosts, subnets and its physical LAN separately. Review existing `acls` and `grants`: any matching rule adds access, so ensure no source covering `tag:relay` reaches them. Check that your Headscale version supports peer relay capabilities.
 
-Create an auth key for `tag:relay`, set `DERPCTL_RELAY_AUTH_KEY` for first registration, and restart with:
+Create an auth key for `tag:relay`, set `DERPCTL_WORKER_RELAY_AUTH_KEY` for first registration, and restart with:
 
 ```sh
 derpctl all-in-one --hostname derp.example.com --data-dir /var/lib/derpctl \
