@@ -19,16 +19,6 @@ const (
 type Policy struct {
 	Revision int64          `json:"revision"`
 	Devices  []DevicePolicy `json:"devices"`
-	Relay    *RelayConfig   `json:"relay,omitempty"`
-}
-
-type RelayConfig struct {
-	Enabled     bool     `json:"enabled"`
-	Port        int      `json:"port"`
-	ControlURL  string   `json:"control_url,omitempty"`
-	Hostname    string   `json:"hostname,omitempty"`
-	Tags        []string `json:"tags,omitempty"`
-	StaticAddrs []string `json:"static_endpoints,omitempty"`
 }
 
 type DevicePolicy struct {

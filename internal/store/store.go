@@ -100,12 +100,6 @@ type Worker struct {
 	CanPort80        bool       `json:"can_port_80"`
 	CertName         string     `json:"cert_name,omitempty"`
 	InsecureForTests bool       `json:"insecure_for_tests"`
-	RelayEnabled     bool       `json:"relay_enabled"`
-	RelayPort        int        `json:"relay_port"`
-	RelayControlURL  string     `json:"relay_control_url,omitempty"`
-	RelayHostname    string     `json:"relay_hostname,omitempty"`
-	RelayTags        []string   `gorm:"serializer:json"               json:"relay_tags,omitempty"`
-	RelayStatic      []string   `gorm:"serializer:json"               json:"relay_static_endpoints,omitempty"`
 	PublicKey        string     `json:"public_key,omitempty"`
 	Version          string     `json:"version,omitempty"`
 	LastSeenAt       *time.Time `json:"last_seen_at,omitempty"`
@@ -189,9 +183,11 @@ func Open(app *nodus.Context, dsn string) (*gorm.DB, error) {
 }
 
 func Migrate(db *gorm.DB) error {
-	if db.Migrator().HasColumn(&Worker{}, "token_hash") {
-		if err := db.Migrator().DropColumn(&Worker{}, "token_hash"); err != nil {
-			return err
+	for _, column := range []string{"token_hash", "relay_enabled", "relay_port", "relay_control_url", "relay_hostname", "relay_tags", "relay_static"} {
+		if db.Migrator().HasColumn(&Worker{}, column) {
+			if err := db.Migrator().DropColumn(&Worker{}, column); err != nil {
+				return err
+			}
 		}
 	}
 

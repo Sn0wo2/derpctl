@@ -347,12 +347,6 @@ func NewAdminCmds(c *Client) []*cobra.Command {
 		{Flag: "can-port-80", Key: "can_port_80", Kind: "bool", Usage: "the node also serves plain HTTP on port 80"},
 		{Flag: "cert-name", Key: "cert_name", Kind: "string", Usage: "override the TLS certificate name in the DERP map"},
 		{Flag: "insecure-for-tests", Key: "insecure_for_tests", Kind: "bool", Usage: "clients skip TLS verification (testing only)"},
-		{Flag: "relay", Key: "relay_enabled", Kind: "bool", Usage: "run the worker's Tailscale peer relay node"},
-		{Flag: "relay-port", Key: "relay_port", Kind: "int", Usage: "peer relay UDP port (0 = random)"},
-		{Flag: "relay-control-url", Key: "relay_control_url", Kind: "string", Usage: "control server URL of the relay node (empty = Tailscale)"},
-		{Flag: "relay-hostname", Key: "relay_hostname", Kind: "string", Usage: "relay node hostname"},
-		{Flag: "relay-tags", Key: "relay_tags", Kind: "strings", Usage: "tags advertised by the relay node"},
-		{Flag: "relay-static-endpoint", Key: "relay_static_endpoints", Kind: "strings", Usage: "public ip:port relay candidates"},
 	}
 
 	var setWorkersWorkers []string
@@ -426,7 +420,7 @@ func NewAdminCmds(c *Client) []*cobra.Command {
 	resources := []Resource{
 		{
 			use: "workers", short: "Manage DERP workers (one region each)", path: "/v1/workers",
-			columns:  []string{"id", "name", "enabled", "online", "region_id", "region_code", "hostname", "derp_port", "stun_port", "relay_enabled", "relay_port", "connections", "total_up", "total_down", "last_seen_at"},
+			columns:  []string{"id", "name", "enabled", "online", "region_id", "region_code", "hostname", "derp_port", "stun_port", "connections", "total_up", "total_down", "last_seen_at"},
 			required: []string{"name", "region-id", "hostname"},
 			fields:   workerFields,
 		},

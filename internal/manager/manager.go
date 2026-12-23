@@ -161,9 +161,6 @@ func (m *Manager) EnsureWorker(spec store.Worker) error {
 			worker.HostName, worker.IPv4, worker.IPv6 = spec.HostName, spec.IPv4, spec.IPv6
 			worker.CertName = spec.CertName
 			worker.STUNPort, worker.DERPPort, worker.CanPort80 = spec.STUNPort, spec.DERPPort, spec.CanPort80
-			worker.RelayEnabled, worker.RelayPort = spec.RelayEnabled, spec.RelayPort
-			worker.RelayControlURL, worker.RelayHostname = spec.RelayControlURL, spec.RelayHostname
-			worker.RelayTags, worker.RelayStatic = spec.RelayTags, spec.RelayStatic
 			worker.RegionID = cmp.Or(spec.RegionID, worker.RegionID)
 			worker.RegionCode = cmp.Or(spec.RegionCode, worker.RegionCode)
 			worker.RegionName = cmp.Or(spec.RegionName, worker.RegionName)

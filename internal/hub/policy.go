@@ -19,7 +19,6 @@ import (
 type Published struct {
 	revision int64
 	devices  map[uint][]wire.DevicePolicy
-	relay    map[uint]*wire.RelayConfig
 	hash     [sha256.Size]byte
 	changed  chan struct{}
 }
@@ -28,10 +27,6 @@ type State struct {
 	candidates []Candidate
 	grants     []store.GroupWorker
 	hash       [sha256.Size]byte
-}
-type RelayEntry struct {
-	ID    uint             `json:"id"`
-	Relay wire.RelayConfig `json:"relay"`
 }
 type Candidate struct {
 	wire.DevicePolicy
@@ -58,7 +53,7 @@ func (h *Hub) Policy(ctx context.Context, workerID uint) (wire.Policy, <-chan st
 		return wire.Policy{}, nil, err
 	}
 
-	return wire.Policy{Revision: p.revision, Devices: p.devices[workerID], Relay: p.relay[workerID]}, p.changed, nil
+	return wire.Policy{Revision: p.revision, Devices: p.devices[workerID]}, p.changed, nil
 }
 
 func (h *Hub) Published(ctx context.Context) (<-chan struct{}, error) {
@@ -83,12 +78,12 @@ func (h *Hub) Current(ctx context.Context) (*Published, error) {
 }
 
 func (s *State) Digest() [sha256.Size]byte {
-	relays := make([]RelayEntry, len(s.workers))
+	workers := make([]uint, len(s.workers))
 	for i := range s.workers {
-		relays[i] = RelayEntry{ID: s.workers[i].ID, Relay: RelayConfig(&s.workers[i])}
+		workers[i] = s.workers[i].ID
 	}
 
-	slices.SortFunc(relays, func(a, b RelayEntry) int { return cmp.Compare(a.ID, b.ID) })
+	slices.Sort(workers)
 
 	grants := slices.Clone(s.grants)
 	slices.SortFunc(grants, func(a, b store.GroupWorker) int {
@@ -97,7 +92,7 @@ func (s *State) Digest() [sha256.Size]byte {
 
 	digest := sha256.New()
 	enc := json.NewEncoder(digest)
-	_ = errors.Join(enc.Encode(s.candidates), enc.Encode(relays), enc.Encode(grants))
+	_ = errors.Join(enc.Encode(workers), enc.Encode(s.candidates), enc.Encode(grants))
 
 	var sum [sha256.Size]byte
 	copy(sum[:], digest.Sum(nil))
@@ -105,11 +100,7 @@ func (s *State) Digest() [sha256.Size]byte {
 	return sum
 }
 
-func RelayConfig(w *store.Worker) wire.RelayConfig {
-	return wire.RelayConfig{Enabled: w.RelayEnabled, Port: w.RelayPort, ControlURL: w.RelayControlURL, Hostname: w.RelayHostname, Tags: w.RelayTags, StaticAddrs: w.RelayStatic}
-}
-
-func (s *State) Build() (map[uint][]wire.DevicePolicy, map[uint]*wire.RelayConfig) {
+func (s *State) Build() map[uint][]wire.DevicePolicy {
 	granted := make(map[uint]map[uint]struct{}, len(s.workers))
 	for _, g := range s.grants {
 		if granted[g.WorkerID] == nil {
@@ -120,7 +111,6 @@ func (s *State) Build() (map[uint][]wire.DevicePolicy, map[uint]*wire.RelayConfi
 	}
 
 	devices := make(map[uint][]wire.DevicePolicy, len(s.workers))
-	relay := make(map[uint]*wire.RelayConfig, len(s.workers))
 
 	var shared []wire.DevicePolicy
 
@@ -153,11 +143,9 @@ func (s *State) Build() (map[uint][]wire.DevicePolicy, map[uint]*wire.RelayConfi
 		}
 
 		devices[w.ID] = allowed
-		cfg := RelayConfig(w)
-		relay[w.ID] = &cfg
 	}
 
-	return devices, relay
+	return devices
 }
 
 func (h *Hub) Recompute(ctx context.Context) error {
@@ -195,8 +183,8 @@ func (h *Hub) Recompute(ctx context.Context) error {
 		return err
 	}
 
-	devices, relay := st.Build()
-	h.pub.Store(&Published{revision: rev, devices: devices, relay: relay, hash: st.hash, changed: make(chan struct{})})
+	devices := st.Build()
+	h.pub.Store(&Published{revision: rev, devices: devices, hash: st.hash, changed: make(chan struct{})})
 
 	if prev != nil {
 		close(prev.changed)

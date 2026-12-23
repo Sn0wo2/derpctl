@@ -97,12 +97,6 @@ type WorkerView struct {
 	CanPort80        bool       `json:"can_port_80"`
 	CertName         string     `json:"cert_name,omitempty"`
 	InsecureForTests bool       `json:"insecure_for_tests"`
-	RelayEnabled     bool       `json:"relay_enabled"`
-	RelayPort        int        `json:"relay_port"`
-	RelayControlURL  string     `json:"relay_control_url,omitempty"`
-	RelayHostname    string     `json:"relay_hostname,omitempty"`
-	RelayTags        []string   `json:"relay_tags,omitempty"`
-	RelayStatic      []string   `json:"relay_static_endpoints,omitempty"`
 	PublicKey        string     `json:"public_key,omitempty"`
 	Version          string     `json:"version,omitempty"`
 	LastSeenAt       *time.Time `json:"last_seen_at,omitempty"`
@@ -220,28 +214,22 @@ type DeviceInput struct {
 	LimitsInput
 }
 type WorkerInput struct {
-	Name             *string   `json:"name"`
-	Enabled          *bool     `json:"enabled"`
-	APIURL           *string   `json:"api_url"`
-	APIToken         *string   `json:"api_token"`
-	RegionID         *int      `json:"region_id"`
-	RegionCode       *string   `json:"region_code"`
-	RegionName       *string   `json:"region_name"`
-	HostName         *string   `json:"hostname"`
-	IPv4             *string   `json:"ipv4"`
-	IPv6             *string   `json:"ipv6"`
-	STUNPort         *int      `json:"stun_port"`
-	DERPPort         *int      `json:"derp_port"`
-	STUNOnly         *bool     `json:"stun_only"`
-	CanPort80        *bool     `json:"can_port_80"`
-	CertName         *string   `json:"cert_name"`
-	InsecureForTests *bool     `json:"insecure_for_tests"`
-	RelayEnabled     *bool     `json:"relay_enabled"`
-	RelayPort        *int      `json:"relay_port"`
-	RelayControlURL  *string   `json:"relay_control_url"`
-	RelayHostname    *string   `json:"relay_hostname"`
-	RelayTags        *[]string `json:"relay_tags"`
-	RelayStatic      *[]string `json:"relay_static_endpoints"`
+	Name             *string `json:"name"`
+	Enabled          *bool   `json:"enabled"`
+	APIURL           *string `json:"api_url"`
+	APIToken         *string `json:"api_token"`
+	RegionID         *int    `json:"region_id"`
+	RegionCode       *string `json:"region_code"`
+	RegionName       *string `json:"region_name"`
+	HostName         *string `json:"hostname"`
+	IPv4             *string `json:"ipv4"`
+	IPv6             *string `json:"ipv6"`
+	STUNPort         *int    `json:"stun_port"`
+	DERPPort         *int    `json:"derp_port"`
+	STUNOnly         *bool   `json:"stun_only"`
+	CanPort80        *bool   `json:"can_port_80"`
+	CertName         *string `json:"cert_name"`
+	InsecureForTests *bool   `json:"insecure_for_tests"`
 }
 type GroupInput struct {
 	Name *string `json:"name"`

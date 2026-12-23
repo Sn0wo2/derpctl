@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"fmt"
 	"net/netip"
-	"net/url"
 	"strings"
 	"time"
 
@@ -23,7 +22,6 @@ var (
 	WorkerColumns = []string{
 		"name", "enabled", "api_url", "api_token", "region_id", "region_code", "region_name", "host_name", "ipv4", "ipv6",
 		"stun_port", "derp_port", "stun_only", "can_port_80", "cert_name", "insecure_for_tests",
-		"relay_enabled", "relay_port", "relay_control_url", "relay_hostname", "relay_tags", "relay_static",
 	}
 )
 
@@ -210,30 +208,15 @@ func Worker(in *wire.WorkerInput, tx *gorm.DB, w *store.Worker) error {
 	w.CanPort80 = lo.FromPtrOr(in.CanPort80, w.CanPort80)
 	w.CertName = lo.FromPtrOr(in.CertName, w.CertName)
 	w.InsecureForTests = lo.FromPtrOr(in.InsecureForTests, w.InsecureForTests)
-	w.RelayEnabled = lo.FromPtrOr(in.RelayEnabled, w.RelayEnabled)
-	w.RelayPort = lo.FromPtrOr(in.RelayPort, w.RelayPort)
-	w.RelayControlURL = lo.FromPtrOr(in.RelayControlURL, w.RelayControlURL)
-	w.RelayHostname = lo.FromPtrOr(in.RelayHostname, w.RelayHostname)
-	w.RelayTags = lo.FromPtrOr(in.RelayTags, w.RelayTags)
-	w.RelayStatic = lo.FromPtrOr(in.RelayStatic, w.RelayStatic)
 
 	return PrepareWorker(tx, w)
 }
 
 func PrepareWorker(tx *gorm.DB, w *store.Worker) error {
-	for _, field := range []*string{&w.Name, &w.HostName, &w.IPv4, &w.IPv6, &w.RegionCode, &w.RegionName, &w.CertName, &w.APIURL, &w.APIToken, &w.RelayControlURL, &w.RelayHostname} {
+	for _, field := range []*string{&w.Name, &w.HostName, &w.IPv4, &w.IPv6, &w.RegionCode, &w.RegionName, &w.CertName, &w.APIURL, &w.APIToken} {
 		*field = strings.TrimSpace(*field)
 	}
 
-	trim := func(in []string) []string {
-		if in == nil {
-			return nil
-		}
-
-		return lo.Compact(lo.Map(in, func(s string, _ int) string { return strings.TrimSpace(s) }))
-	}
-
-	w.RelayTags, w.RelayStatic = trim(w.RelayTags), trim(w.RelayStatic)
 	if w.ID == 0 && w.RegionID == 0 {
 		var used []int
 		if err := tx.Model(&store.Worker{}).Where("region_id >= ?", minRegionID).Order("region_id").Pluck("region_id", &used).Error; err != nil {
@@ -265,23 +248,8 @@ func PrepareWorker(tx *gorm.DB, w *store.Worker) error {
 		return utils.HTTP{}.Invalid("stun_port must be -1 (disabled), 0 (default 3478) or a port number")
 	case w.DERPPort < 0 || w.DERPPort > 65535:
 		return utils.HTTP{}.Invalid("derp_port must be 0 (default 443) or a port number")
-	case w.RelayPort < 0 || w.RelayPort > 65535:
-		return utils.HTTP{}.Invalid("relay_port must be 0 (random) or a port number")
 	case !(utils.Net{}).ValidAPIURL(w.APIURL):
 		return utils.HTTP{}.Invalid("api_url must be an http(s) URL or unix:/path")
-	}
-
-	for _, s := range w.RelayStatic {
-		if _, err := netip.ParseAddrPort(s); err != nil {
-			return utils.HTTP{}.Invalid("invalid relay_static_endpoints entry %q: %v", s, err)
-		}
-	}
-
-	if w.RelayControlURL != "" {
-		u, err := url.Parse(w.RelayControlURL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return utils.HTTP{}.Invalid("relay_control_url must be an http(s) URL")
-		}
 	}
 
 	w.RegionCode = cmp.Or(w.RegionCode, fmt.Sprintf("derpctl-%d", w.RegionID))
