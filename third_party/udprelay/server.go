@@ -15,7 +15,6 @@ import (
 	"fmt"
 	"net/netip"
 	"runtime"
-	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -63,6 +62,8 @@ const (
 
 // Server implements an experimental UDP relay server.
 type Server struct {
+	members   map[*extension]tailcfg.DERPMapView
+	discovery *extension
 	// The following fields are initialized once and never mutated.
 	logf                logger.Logf
 	disco               key.DiscoPrivate
@@ -97,7 +98,7 @@ type Server struct {
 	// held, i.e. mu must be held around write ops. Read ops in performance
 	// sensitive paths, e.g. packet forwarding, do not need to acquire mu.
 	serverEndpointByVNI   sync.Map // key is uint32 (Geneve VNI), value is [*serverEndpoint]
-	serverEndpointByDisco map[key.SortedPairOfDiscoPublic]*serverEndpoint
+	serverEndpointByDisco map[allocation]*serverEndpoint
 }
 
 const macSecretRotationInterval = time.Minute * 2
@@ -108,11 +109,16 @@ const (
 	totalPossibleVNI = maxVNI - minVNI + 1
 )
 
-// serverEndpoint contains Server-internal [endpoint.ServerEndpoint] state.
+type allocation struct {
+	owner *extension
+	pair  key.SortedPairOfDiscoPublic
+}
+
 type serverEndpoint struct {
-	gate  Gate
-	nodes [2]key.NodePublic
-	flow  Flow
+	serverDisco key.DiscoPublic
+	gate        Gate
+	nodes       [2]key.NodePublic
+	flow        Flow
 
 	// discoPubKeys contains the key.DiscoPublic of the served clients. The
 	// indexing of this array aligns with the following fields, e.g.
@@ -411,7 +417,7 @@ func NewServer(logf logger.Logf, port uint16, onlyStaticAddrPorts bool, metrics 
 		steadyStateLifetime:   defaultSteadyStateLifetime,
 		closeCh:               make(chan struct{}),
 		onlyStaticAddrPorts:   onlyStaticAddrPorts,
-		serverEndpointByDisco: make(map[key.SortedPairOfDiscoPublic]*serverEndpoint),
+		serverEndpointByDisco: make(map[allocation]*serverEndpoint),
 		nextVNI:               minVNI,
 		cloudInfo:             cloudinfo.New(logf),
 		controlKnobs:          knobs,
@@ -809,12 +815,13 @@ func (s *Server) handlePacket(from netip.AddrPort, b []byte) (write []byte, to n
 	if err != nil {
 		return nil, netip.AddrPort{}, false
 	}
-	e, ok := s.serverEndpointByVNI.Load(gh.VNI.Get())
+	value, ok := s.serverEndpointByVNI.Load(gh.VNI.Get())
 	if !ok {
 		// unknown VNI
 		return nil, netip.AddrPort{}, false
 	}
 
+	e := value.(*serverEndpoint)
 	now := mono.Now()
 	if gh.Control {
 		if gh.Protocol != packet.GeneveProtocolDisco {
@@ -823,11 +830,11 @@ func (s *Server) handlePacket(from netip.AddrPort, b []byte) (write []byte, to n
 		}
 		msg := b[packet.GeneveFixedHeaderLength:]
 		secrets := s.getMACSecrets(now)
-		write, to = e.(*serverEndpoint).handleSealedDiscoControlMsg(from, msg, s.discoPublic, secrets, now, s.metrics)
+		write, to = e.handleSealedDiscoControlMsg(from, msg, e.serverDisco, secrets, now, s.metrics)
 		isDataPacket = false
 		return
 	}
-	write, to = e.(*serverEndpoint).handleDataPacket(from, b, now)
+	write, to = e.handleDataPacket(from, b, now)
 	isDataPacket = true
 	return
 }
@@ -984,15 +991,6 @@ func (s *Server) getNextVNILocked() (uint32, error) {
 	return 0, errors.New("VNI pool exhausted")
 }
 
-// getAllAddrPortsCopyLocked returns a copy of the combined
-// [Server.staticAddrPorts] and [Server.dynamicAddrPorts] slices.
-func (s *Server) getAllAddrPortsCopyLocked() []netip.AddrPort {
-	addrPorts := make([]netip.AddrPort, 0, len(s.dynamicAddrPorts)+s.staticAddrPorts.Len())
-	addrPorts = append(addrPorts, s.staticAddrPorts.AsSlice()...)
-	addrPorts = append(addrPorts, slices.Clone(s.dynamicAddrPorts)...)
-	return addrPorts
-}
-
 // AllocateEndpoint allocates an [endpoint.ServerEndpoint] for the provided pair
 // of [key.DiscoPublic]'s. If an allocation already exists for discoA and discoB
 // it is returned without modification/reallocation. AllocateEndpoint returns
@@ -1000,6 +998,10 @@ func (s *Server) getAllAddrPortsCopyLocked() []netip.AddrPort {
 //  1. [ErrServerClosed] if the server has been closed.
 //  2. [ErrServerNotReady] if the server is not ready.
 func (s *Server) AllocateEndpoint(pair key.SortedPairOfDiscoPublic, nodes [2]key.NodePublic, gate Gate) (endpoint.ServerEndpoint, error) {
+	return s.allocateEndpoint(pair, nodes, gate, nil)
+}
+
+func (s *Server) allocateEndpoint(pair key.SortedPairOfDiscoPublic, nodes [2]key.NodePublic, gate Gate, owner *extension) (endpoint.ServerEndpoint, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -1015,21 +1017,27 @@ func (s *Server) AllocateEndpoint(pair key.SortedPairOfDiscoPublic, nodes [2]key
 		return endpoint.ServerEndpoint{}, errors.New("zero client disco key")
 	}
 
-	if s.staticAddrPorts.Len() == 0 && len(s.dynamicAddrPorts) == 0 {
+	static, disco, public := s.staticAddrPorts, s.disco, s.discoPublic
+	if owner != nil {
+		static, disco = owner.staticEndpoints, owner.disco
+		public = disco.Public()
+	}
+	id := allocation{owner, pair}
+	if static.Len() == 0 && len(s.dynamicAddrPorts) == 0 {
 		return endpoint.ServerEndpoint{}, ErrServerNotReady{RetryAfter: endpoint.ServerRetryAfter}
 	}
 
-	if discoA.Compare(s.discoPublic) == 0 || discoB.Compare(s.discoPublic) == 0 {
-		return endpoint.ServerEndpoint{}, fmt.Errorf("client disco equals server disco: %s", s.discoPublic.ShortString())
+	if discoA.Compare(public) == 0 || discoB.Compare(public) == 0 {
+		return endpoint.ServerEndpoint{}, fmt.Errorf("client disco equals server disco: %s", public.ShortString())
 	}
 
-	e, ok := s.serverEndpointByDisco[pair]
+	e, ok := s.serverEndpointByDisco[id]
 	if ok && e.nodes != nodes {
 		return endpoint.ServerEndpoint{}, errors.New("relay identity changed")
 	}
 
 	if ok && e.maybeExpire(mono.Now(), s.bindLifetime, s.steadyStateLifetime, s.metrics) {
-		delete(s.serverEndpointByDisco, pair)
+		delete(s.serverEndpointByDisco, id)
 		s.serverEndpointByVNI.Delete(e.vni)
 
 		ok = false
@@ -1042,14 +1050,14 @@ func (s *Server) AllocateEndpoint(pair key.SortedPairOfDiscoPublic, nodes [2]key
 		// TODO: consider ServerEndpoint.BindLifetime -= time.Now()-e.allocatedAt
 		// to give the client a more accurate picture of the bind window.
 		return endpoint.ServerEndpoint{
-			ServerDisco: s.discoPublic,
+			ServerDisco: public,
 			// Returning the "latest" addrPorts for an existing allocation is
 			// the simple choice. It may not be the best depending on client
 			// behaviors and endpoint state (bound or not). We might want to
 			// consider storing them (maybe interning) in the [*serverEndpoint]
 			// at allocation time.
 			ClientDisco:         pair.Get(),
-			AddrPorts:           s.getAllAddrPortsCopyLocked(),
+			AddrPorts:           append(static.AsSlice(), s.dynamicAddrPorts...),
 			VNI:                 e.vni,
 			LamportID:           e.lamportID,
 			BindLifetime:        tstime.GoDuration{Duration: s.bindLifetime},
@@ -1064,6 +1072,7 @@ func (s *Server) AllocateEndpoint(pair key.SortedPairOfDiscoPublic, nodes [2]key
 
 	s.lamportID++
 	e = &serverEndpoint{
+		serverDisco:  public,
 		discoPubKeys: pair,
 		nodes:        nodes,
 		gate:         gate,
@@ -1071,18 +1080,18 @@ func (s *Server) AllocateEndpoint(pair key.SortedPairOfDiscoPublic, nodes [2]key
 		allocatedAt:  mono.Now(),
 		vni:          vni,
 	}
-	e.discoSharedSecrets[0] = s.disco.Shared(e.discoPubKeys.Get()[0])
-	e.discoSharedSecrets[1] = s.disco.Shared(e.discoPubKeys.Get()[1])
+	e.discoSharedSecrets[0] = disco.Shared(e.discoPubKeys.Get()[0])
+	e.discoSharedSecrets[1] = disco.Shared(e.discoPubKeys.Get()[1])
 
-	s.serverEndpointByDisco[pair] = e
+	s.serverEndpointByDisco[id] = e
 	s.serverEndpointByVNI.Store(e.vni, e)
 
 	s.logf("allocated endpoint vni=%d lamportID=%d disco[0]=%v disco[1]=%v", e.vni, e.lamportID, pair.Get()[0].ShortString(), pair.Get()[1].ShortString())
 	s.metrics.updateEndpoint(endpointClosed, endpointConnecting)
 	return endpoint.ServerEndpoint{
-		ServerDisco:         s.discoPublic,
+		ServerDisco:         public,
 		ClientDisco:         pair.Get(),
-		AddrPorts:           s.getAllAddrPortsCopyLocked(),
+		AddrPorts:           append(static.AsSlice(), s.dynamicAddrPorts...),
 		VNI:                 e.vni,
 		LamportID:           e.lamportID,
 		BindLifetime:        tstime.GoDuration{Duration: s.bindLifetime},
@@ -1109,14 +1118,18 @@ func (e *serverEndpoint) extractClientInfo() [2]status.ClientInfo {
 // entry containing detailed info about the server and clients involved in
 // each session. This information is intended for debugging/status UX, and
 // should not be relied on for any purpose outside of that.
-func (s *Server) GetSessions() []status.ServerSession {
+func (s *Server) GetSessions() []status.ServerSession { return s.sessions(nil) }
+func (s *Server) sessions(owner *extension) []status.ServerSession {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return nil
 	}
 	var sessions = make([]status.ServerSession, 0, len(s.serverEndpointByDisco))
-	for _, se := range s.serverEndpointByDisco {
+	for id, se := range s.serverEndpointByDisco {
+		if id.owner != owner {
+			continue
+		}
 		clientInfos := se.extractClientInfo()
 		sessions = append(sessions, status.ServerSession{
 			VNI:     se.vni,

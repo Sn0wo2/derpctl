@@ -16,7 +16,6 @@ import (
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnext"
 	"tailscale.com/ipn/localapi"
-	"tailscale.com/net/udprelay/endpoint"
 	"tailscale.com/net/udprelay/status"
 	"tailscale.com/syncs"
 	"tailscale.com/tailcfg"
@@ -80,10 +79,7 @@ func newExtension(logf logger.Logf, sb ipnext.SafeBackend) (ipnext.Extension, er
 	e := &extension{
 		sys:   sb.Sys(),
 		peers: source.DebugPeerDiscoKeys,
-		newServerFn: func(logf logger.Logf, port uint16, onlyStaticAddrPorts bool) (relayServer, error) {
-			return NewServer(logf, port, onlyStaticAddrPorts, sb.Sys().UserMetricsRegistry(), sb.Sys().ControlKnobs())
-		},
-		logf: logger.WithPrefix(logf, featureName+": "),
+		logf:  logger.WithPrefix(logf, featureName+": "),
 	}
 	e.ec = sb.Sys().Bus.Get().Client("relayserver.extension")
 	e.respPub = eventbus.Publish[magicsock.UDPRelayAllocResp](e.ec)
@@ -94,29 +90,25 @@ func newExtension(logf logger.Logf, sb ipnext.SafeBackend) (ipnext.Extension, er
 	return e, nil
 }
 
-// relayServer is an interface for [udprelay.Server].
-type relayServer interface {
-	Close() error
-	AllocateEndpoint(pair key.SortedPairOfDiscoPublic, nodes [2]key.NodePublic, gate Gate) (endpoint.ServerEndpoint, error)
-	GetSessions() []status.ServerSession
-	SetDERPMapView(tailcfg.DERPMapView)
-	SetStaticAddrPorts(addrPorts views.Slice[netip.AddrPort])
-}
+var listeners = struct {
+	sync.Mutex
+	ports map[uint16]*Server
+}{ports: make(map[uint16]*Server)}
 
 // extension is an [ipnext.Extension] managing the relay server on platforms
 // that import this package.
 type extension struct {
-	sys         *tsd.System
-	peers       func() map[key.NodePublic]key.DiscoPublic
-	gate        Gate
-	newServerFn func(logf logger.Logf, port uint16, onlyStaticAddrPorts bool) (relayServer, error) // swappable for tests
-	logf        logger.Logf
-	ec          *eventbus.Client
-	respPub     *eventbus.Publisher[magicsock.UDPRelayAllocResp]
+	sys     *tsd.System
+	peers   func() map[key.NodePublic]key.DiscoPublic
+	gate    Gate
+	disco   key.DiscoPrivate
+	logf    logger.Logf
+	ec      *eventbus.Client
+	respPub *eventbus.Publisher[magicsock.UDPRelayAllocResp]
 
 	mu                            syncs.Mutex                 // guards the following fields
 	shutdown                      bool                        // true if Shutdown() has been called
-	rs                            relayServer                 // nil when disabled
+	rs                            *Server                     // nil when disabled
 	port                          *uint16                     // ipn.Prefs.RelayServerPort, nil if disabled
 	staticEndpoints               views.Slice[netip.AddrPort] // ipn.Prefs.RelayServerStaticEndpoints
 	derpMapView                   tailcfg.DERPMapView         // latest seen over the eventbus
@@ -143,7 +135,12 @@ func (e *extension) onDERPMapView(view tailcfg.DERPMapView) {
 	defer e.mu.Unlock()
 	e.derpMapView = view
 	if e.rs != nil {
-		e.rs.SetDERPMapView(view)
+		listeners.Lock()
+		e.rs.members[e] = view
+		if e.rs.discovery == e {
+			e.rs.SetDERPMapView(view)
+		}
+		listeners.Unlock()
 	}
 }
 
@@ -193,7 +190,7 @@ func (e *extension) onAllocReq(req magicsock.UDPRelayAllocReq) {
 			return
 		}
 	}
-	se, err := e.rs.AllocateEndpoint(pair, nodes, e.gate)
+	se, err := e.rs.allocateEndpoint(pair, nodes, e.gate, e)
 	if err != nil {
 		e.logf("error allocating endpoint: %v", err)
 		return
@@ -222,13 +219,27 @@ func (e *extension) onAllocReq(req magicsock.UDPRelayAllocReq) {
 }
 
 func (e *extension) tryStartRelayServerLocked() {
-	rs, err := e.newServerFn(e.logf, *e.port, false)
-	if err != nil {
-		e.logf("error initializing server: %v", err)
-		return
+	listeners.Lock()
+	defer listeners.Unlock()
+	port := *e.port
+	rs := listeners.ports[port]
+	if rs == nil {
+		var err error
+		rs, err = NewServer(e.logf, port, false, e.sys.UserMetricsRegistry(), e.sys.ControlKnobs())
+		if err != nil {
+			e.logf("error initializing server: %v", err)
+			return
+		}
+		rs.members = make(map[*extension]tailcfg.DERPMapView)
+		rs.discovery = e
+		rs.SetDERPMapView(e.derpMapView)
+		if port != 0 {
+			listeners.ports[port] = rs
+		}
 	}
+	rs.members[e] = e.derpMapView
+	e.disco = key.NewDisco()
 	e.rs = rs
-	e.rs.SetDERPMapView(e.derpMapView)
 }
 
 func (e *extension) relayServerShouldBeRunningLocked() bool {
@@ -237,7 +248,6 @@ func (e *extension) relayServerShouldBeRunningLocked() bool {
 
 // handleRelayServerLifetimeLocked handles the lifetime of [e.rs].
 func (e *extension) handleRelayServerLifetimeLocked() {
-	defer e.handleRelayServerStaticAddrPortsLocked()
 	if !e.relayServerShouldBeRunningLocked() {
 		e.stopRelayServerLocked()
 		return
@@ -245,13 +255,6 @@ func (e *extension) handleRelayServerLifetimeLocked() {
 		return // already running
 	}
 	e.tryStartRelayServerLocked()
-}
-
-func (e *extension) handleRelayServerStaticAddrPortsLocked() {
-	if e.rs != nil {
-		// TODO(jwhited): env var support
-		e.rs.SetStaticAddrPorts(e.staticEndpoints)
-	}
 }
 
 func (e *extension) selfNodeViewChanged(nodeView tailcfg.NodeView) {
@@ -279,10 +282,43 @@ func (e *extension) profileStateChanged(_ ipn.LoginProfileView, prefs ipn.PrefsV
 }
 
 func (e *extension) stopRelayServerLocked() {
-	if e.rs != nil {
-		e.rs.Close()
+	rs := e.rs
+	if rs == nil {
+		return
 	}
 	e.rs = nil
+	listeners.Lock()
+	defer listeners.Unlock()
+	delete(rs.members, e)
+	if len(rs.members) == 0 {
+		delete(listeners.ports, *e.port)
+		rs.Close()
+		return
+	}
+	if rs.discovery == e {
+		for next, view := range rs.members {
+			rs.discovery = next
+			rs.SetDERPMapView(view)
+			break
+		}
+	}
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	for k, ep := range rs.serverEndpointByDisco {
+		if k.owner != e {
+			continue
+		}
+		ep.mu.Lock()
+		before := ep.stateLocked()
+		ep.closed = true
+		if ep.flow != nil {
+			ep.flow.Close()
+		}
+		rs.metrics.updateEndpoint(before, endpointClosed)
+		ep.mu.Unlock()
+		rs.serverEndpointByVNI.Delete(ep.vni)
+		delete(rs.serverEndpointByDisco, k)
+	}
 }
 
 // Shutdown implements [ipnlocal.Extension].
@@ -313,7 +349,7 @@ func (e *extension) serverStatus() status.ServerStatus {
 		return st
 	}
 	st.UDPPort = new(*e.port)
-	st.Sessions = e.rs.GetSessions()
+	st.Sessions = e.rs.sessions(e)
 	return st
 }
 
