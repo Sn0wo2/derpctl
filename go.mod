@@ -24,6 +24,7 @@ require (
 	golang.org/x/time v0.16.0
 	gorm.io/gorm v1.31.2
 	tailscale.com v1.106.8
+	tailscale.com/client/tailscale/v2 v2.13.0
 )
 
 require (
