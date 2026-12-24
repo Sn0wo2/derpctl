@@ -6,8 +6,8 @@ import (
 	"go.yaml.in/yaml/v3"
 	"tailscale.com/tailcfg"
 
-	"github.com/Sn0wo2/derpctl/internal/store"
-	"github.com/Sn0wo2/derpctl/internal/utils"
+	jsonx "github.com/Sn0wo2/derpctl/internal/common/json"
+	"github.com/Sn0wo2/derpctl/internal/storage"
 )
 
 type Document struct {
@@ -36,7 +36,7 @@ type Node struct {
 	InsecureForTests bool                 `json:",omitempty" yaml:"insecurefortests,omitempty"`
 }
 
-func Build(workers []store.Worker, omitDefaultRegions bool) *tailcfg.DERPMap {
+func Build(workers []storage.Worker, omitDefaultRegions bool) *tailcfg.DERPMap {
 	m := &tailcfg.DERPMap{Regions: make(map[tailcfg.DERPRegionID]*tailcfg.DERPRegion, len(workers)), OmitDefaultRegions: omitDefaultRegions}
 	for _, w := range workers {
 		if !w.Enabled {
@@ -54,12 +54,12 @@ func Build(workers []store.Worker, omitDefaultRegions bool) *tailcfg.DERPMap {
 }
 
 func TailscalePolicy(m *tailcfg.DERPMap) ([]byte, error) {
-	return utils.JSON{}.Marshal(struct {
+	return jsonx.Marshal(struct {
 		DERPMap Document `json:"derpMap"`
 	}{Convert(m)})
 }
 
-func HeadscaleJSON(m *tailcfg.DERPMap) ([]byte, error) { return utils.JSON{}.Marshal(m) }
+func HeadscaleJSON(m *tailcfg.DERPMap) ([]byte, error) { return jsonx.Marshal(m) }
 
 func HeadscaleYAML(m *tailcfg.DERPMap) ([]byte, error) {
 	var buf bytes.Buffer

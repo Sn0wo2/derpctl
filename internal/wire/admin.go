@@ -20,17 +20,14 @@ func (o *Optional[T]) UnmarshalJSON(b []byte) error {
 func (o Optional[T]) MarshalJSON() ([]byte, error) { return o.Nullable.MarshalJSON() }
 func (o Optional[T]) IsZero() bool                 { return !o.IsSpecified() }
 
-type (
-	Command struct{}
-	Limits  struct {
-		QuotaBytes    int64  `json:"quota_bytes"`
-		QuotaMode     string `json:"quota_mode"`
-		QuotaReset    string `json:"quota_reset"`
-		QuotaResetDay int    `json:"quota_reset_day"`
-		RateUpBps     int64  `json:"rate_up_bps"`
-		RateDownBps   int64  `json:"rate_down_bps"`
-	}
-)
+type Limits struct {
+	QuotaBytes    int64  `json:"quota_bytes"`
+	QuotaMode     string `json:"quota_mode"`
+	QuotaReset    string `json:"quota_reset"`
+	QuotaResetDay int    `json:"quota_reset_day"`
+	RateUpBps     int64  `json:"rate_up_bps"`
+	RateDownBps   int64  `json:"rate_down_bps"`
+}
 
 type Usage struct {
 	QuotaPeriodStart time.Time `json:"quota_period_start"`

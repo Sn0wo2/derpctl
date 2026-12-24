@@ -16,10 +16,10 @@ import (
 	"syscall"
 
 	"github.com/Sn0wo2/caelum"
-	"github.com/Sn0wo2/derpctl/internal/manager"
-	"github.com/Sn0wo2/derpctl/internal/store"
-	"github.com/Sn0wo2/derpctl/internal/utils"
-	"github.com/Sn0wo2/derpctl/internal/worker"
+	"github.com/Sn0wo2/derpctl/internal/common/cli"
+	netx "github.com/Sn0wo2/derpctl/internal/common/netx"
+	"github.com/Sn0wo2/derpctl/internal/core"
+	"github.com/Sn0wo2/derpctl/internal/storage"
 	"github.com/Sn0wo2/ordo"
 	"github.com/Sn0wo2/ordo/format/env"
 	"github.com/prometheus/client_golang/prometheus"
@@ -57,7 +57,7 @@ func main() {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
-			if err := (utils.CLI{}).Env(cmd.Root().PersistentFlags(), "DERPCTL_"); err != nil {
+			if err := cli.Env(cmd.Root().PersistentFlags(), "DERPCTL_"); err != nil {
 				return err
 			}
 
@@ -99,38 +99,38 @@ func main() {
 		return nil
 	}
 
-	var mcfg manager.Config
+	var mcfg core.ManagerConfig
 
 	managerCmd := &cobra.Command{
 		Use:   "manager",
 		Short: "Run the manager: REST API, DERP map and worker control",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if err := (utils.CLI{}).Env(cmd.Flags(), "DERPCTL_MANAGER_"); err != nil {
+			if err := cli.Env(cmd.Flags(), "DERPCTL_MANAGER_"); err != nil {
 				return err
 			}
 
 			mcfg.Version = version
 
-			return run(manager.New(mcfg))
+			return run(core.NewManager(mcfg))
 		},
 	}
-	mcfg.BindFlags(managerCmd.Flags(), "sqlite://derpctl.db")
+	bindManagerFlags(managerCmd.Flags(), &mcfg, "sqlite://derpctl.db")
 
-	var wcfg worker.Config
+	var wcfg core.WorkerConfig
 
 	workerCmd := &cobra.Command{
 		Use:   "worker",
 		Short: "Run a DERP + STUN worker, optionally controlled by a manager",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if err := (utils.CLI{}).Env(cmd.Flags(), "DERPCTL_WORKER_"); err != nil {
+			if err := cli.Env(cmd.Flags(), "DERPCTL_WORKER_"); err != nil {
 				return err
 			}
 
 			wcfg.Version = version
 
-			w, err := worker.New(wcfg)
+			w, err := core.NewWorker(wcfg)
 			if err != nil {
 				return err
 			}
@@ -142,13 +142,13 @@ func main() {
 	workerFlags.StringVar(&wcfg.DataDir, "data-dir", "derpctl-worker", "directory for the DERP key, ledger and policy cache")
 	workerFlags.StringVar(&wcfg.Listen, "listen", "127.0.0.1:8081", "DERP listen address, host:port or unix:/path (plain HTTP, put a TLS reverse proxy in front)")
 	workerFlags.StringVar(&wcfg.APIToken, "api-token", "", "optional bearer token for /worker/v1 API and /metrics; both disabled if empty")
-	wcfg.BindServeFlags(workerFlags)
+	bindWorkerFlags(workerFlags, &wcfg)
 
 	var (
 		dataDir string
-		acfg    manager.Config
-		awcfg   worker.Config
-		spec    store.Worker
+		acfg    core.ManagerConfig
+		awcfg   core.WorkerConfig
+		spec    storage.Worker
 	)
 
 	allInOneCmd := &cobra.Command{
@@ -156,7 +156,7 @@ func main() {
 		Short: "Run the manager and one embedded DERP + STUN worker in a single process",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if err := (utils.CLI{}).Env(cmd.Flags(), "DERPCTL_MANAGER_", "DERPCTL_WORKER_"); err != nil {
+			if err := cli.Env(cmd.Flags(), "DERPCTL_MANAGER_", "DERPCTL_WORKER_"); err != nil {
 				return err
 			}
 
@@ -183,16 +183,16 @@ func main() {
 				}
 			}
 
-			m := manager.New(acfg)
+			m := core.NewManager(acfg)
 
-			w, err := worker.New(awcfg)
+			w, err := core.NewWorker(awcfg)
 			if err != nil {
 				return err
 			}
 
 			register := nodus.Func(func(*nodus.Context) error {
 				spec.APIURL, spec.APIToken = awcfg.Listen, awcfg.APIToken
-				if !(utils.Net{}).IsUnix(awcfg.Listen) {
+				if !netx.IsUnix(awcfg.Listen) {
 					host, port, _ := net.SplitHostPort(w.Addr())
 					if ip, err := netip.ParseAddr(host); err != nil || ip.IsUnspecified() {
 						host = "127.0.0.1"
@@ -209,9 +209,9 @@ func main() {
 	}
 	allFlags := allInOneCmd.Flags()
 	allFlags.StringVar(&dataDir, "data-dir", "derpctl-data", "directory for the database and the embedded worker state")
-	acfg.BindFlags(allFlags, "")
+	bindManagerFlags(allFlags, &acfg, "")
 	allFlags.StringVar(&awcfg.Listen, "derp-listen", "127.0.0.1:8081", "DERP listen address of the embedded worker, host:port or unix:/path (plain HTTP, put a TLS reverse proxy in front)")
-	awcfg.BindServeFlags(allFlags)
+	bindWorkerFlags(allFlags, &awcfg)
 	allFlags.StringVar(&spec.HostName, "hostname", "", "public hostname or IP clients connect to, as advertised in the DERP map (required)")
 	allFlags.IntVar(&spec.RegionID, "region-id", 0, "DERP region id (>= 900; 0 picks the lowest free one)")
 	allFlags.StringVar(&spec.RegionCode, "region-code", "", "DERP region code")

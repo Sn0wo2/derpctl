@@ -41,7 +41,7 @@ type WorkerInfo struct {
 
 type Record struct {
 	Transport string     `json:"transport,omitempty"`
-	Seq       int64      `gorm:"primaryKey;autoIncrement:false" json:"seq"`
+	Seq       int64      `json:"seq"`
 	Kind      string     `json:"kind"`
 	At        time.Time  `json:"at"`
 	NodeKey   string     `json:"node_key"`

@@ -14,7 +14,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Sn0wo2/derpctl/internal/utils"
+	"github.com/Sn0wo2/derpctl/internal/common/cli"
+	"github.com/Sn0wo2/derpctl/internal/transport"
 	"github.com/Sn0wo2/derpctl/internal/wire"
 	"github.com/go-resty/resty/v2"
 	"github.com/jedib0t/go-pretty/v6/table"
@@ -32,12 +33,12 @@ type Resource struct {
 	use, short, path           string
 	aliases, columns, required []string
 	actions                    []string
-	fields                     []utils.Field
+	fields                     []cli.Field
 	extra                      []*cobra.Command
 }
 
 func (c *Client) Do(cmd *cobra.Command, method, path string, query url.Values, body any) ([]byte, error) {
-	tr, base := (utils.Net{}).Transport(c.Server)
+	tr, base := transport.Transport(c.Server)
 
 	req := resty.New().SetTransport(tr).SetBaseURL(base).SetRedirectPolicy(resty.NoRedirectPolicy()).R().SetContext(cmd.Context()).SetQueryParamsFromValues(query)
 	if c.Token != "" {
@@ -184,9 +185,9 @@ func (c *Client) List(short, path string, columns []string) *cobra.Command {
 	cmd := &cobra.Command{
 		Use: "list", Short: short, Aliases: []string{"ls"}, Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			queries := []utils.Query{{Flag: "q", Usage: "search text"}, {Flag: "limit", Usage: "maximum number of rows"}, {Flag: "offset", Usage: "rows to skip"}}
+			queries := []cli.QueryField{{Flag: "q", Usage: "search text"}, {Flag: "limit", Usage: "maximum number of rows"}, {Flag: "offset", Usage: "rows to skip"}}
 
-			return c.Run(cmd, http.MethodGet, path, (utils.CLI{}).Query(cmd, queries), nil, columns)
+			return c.Run(cmd, http.MethodGet, path, cli.Query(cmd, queries), nil, columns)
 		},
 	}
 
@@ -198,11 +199,11 @@ func (c *Client) List(short, path string, columns []string) *cobra.Command {
 	return cmd
 }
 
-func (c *Client) Simple(use, short, path, pick string, columns []string, queries ...utils.Query) *cobra.Command {
+func (c *Client) Simple(use, short, path, pick string, columns []string, queries ...cli.QueryField) *cobra.Command {
 	cmd := &cobra.Command{
 		Use: use, Short: short, Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			out, err := c.Do(cmd, http.MethodGet, path, (utils.CLI{}).Query(cmd, queries), nil)
+			out, err := c.Do(cmd, http.MethodGet, path, cli.Query(cmd, queries), nil)
 			if err != nil {
 				return err
 			}
@@ -233,7 +234,7 @@ func (res Resource) Command(c *Client) *cobra.Command {
 	create := &cobra.Command{
 		Use: "create", Short: "Create a new one", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			body, err := (utils.CLI{}).Collect(cmd, res.fields)
+			body, err := cli.Collect(cmd, res.fields)
 			if err != nil {
 				return err
 			}
@@ -241,14 +242,14 @@ func (res Resource) Command(c *Client) *cobra.Command {
 			return c.Run(cmd, http.MethodPost, res.path, nil, body, nil)
 		},
 	}
-	(utils.CLI{}).Bind(create, res.fields)
+	cli.Bind(create, res.fields)
 
 	for _, name := range res.required {
 		_ = create.MarkFlagRequired(name)
 	}
 
 	update := c.IDCmd(res.path, "update", "Change one by ID", func(cmd *cobra.Command, path string) error {
-		body, err := (utils.CLI{}).Collect(cmd, res.fields)
+		body, err := cli.Collect(cmd, res.fields)
 		if err != nil {
 			return err
 		}
@@ -259,7 +260,7 @@ func (res Resource) Command(c *Client) *cobra.Command {
 
 		return c.Run(cmd, http.MethodPatch, path, nil, body, nil)
 	})
-	(utils.CLI{}).Bind(update, res.fields)
+	cli.Bind(update, res.fields)
 
 	del := c.IDCmd(res.path, "delete", "Delete one by ID", func(cmd *cobra.Command, path string) error {
 		_, err := c.Do(cmd, http.MethodDelete, path, nil, nil)
@@ -306,7 +307,7 @@ func NewAdminCmds(c *Client) []*cobra.Command {
 	deviceColumns := append([]string{"id", "name", "user_name", "node_key", "source", "banned", "allowed"}, usage...)
 	accountActions := []string{"ban", "unban", "kick", "reset-quota"}
 
-	limitFields := []utils.Field{
+	limitFields := []cli.Field{
 		{Flag: "quota-bytes", Key: "quota_bytes", Kind: "int", Usage: "traffic quota in bytes (0 = unlimited)"},
 		{Flag: "quota-mode", Key: "quota_mode", Kind: "string", Usage: "what the quota counts: total, up or down"},
 		{Flag: "quota-reset", Key: "quota_reset", Kind: "string", Usage: "quota reset period: none, daily, weekly or monthly"},
@@ -315,14 +316,14 @@ func NewAdminCmds(c *Client) []*cobra.Command {
 		{Flag: "rate-down", Key: "rate_down_bps", Kind: "int", Usage: "download rate limit in bytes/second (0 = unlimited)"},
 	}
 
-	userFields := append([]utils.Field{
+	userFields := append([]cli.Field{
 		{Flag: "name", Key: "name", Kind: "string", Usage: "user name"},
 		{Flag: "note", Key: "note", Kind: "string", Usage: "free-form note"},
 		{Flag: "group", Key: "group_id", Kind: "id", Usage: `permission group ID, "none" to clear`},
 		{Flag: "expires", Key: "expires_at", Kind: "time", Usage: `expiry: RFC 3339 time, duration from now (e.g. 720h) or "never"`},
 	}, limitFields...)
 
-	deviceFields := append([]utils.Field{
+	deviceFields := append([]cli.Field{
 		{Flag: "node-key", Key: "node_key", Kind: "string", Usage: "node public key (nodekey:<hex>)"},
 		{Flag: "user", Key: "user_id", Kind: "id", Usage: `owning user ID, "none" to detach`},
 		{Flag: "name", Key: "name", Kind: "string", Usage: "device name"},
@@ -330,7 +331,7 @@ func NewAdminCmds(c *Client) []*cobra.Command {
 		{Flag: "expires", Key: "expires_at", Kind: "time", Usage: `expiry: RFC 3339 time, duration from now (e.g. 720h) or "never"`},
 	}, limitFields...)
 
-	workerFields := []utils.Field{
+	workerFields := []cli.Field{
 		{Flag: "name", Key: "name", Kind: "string", Usage: "unique worker name"},
 		{Flag: "enabled", Key: "enabled", Kind: "bool", Usage: "include the worker in the DERP map and let control manage it"},
 		{Flag: "api-url", Key: "api_url", Kind: "string", Usage: "worker REST API base URL control connects to, http(s)://host:port or unix:/path (empty = not controlled)"},
@@ -428,7 +429,7 @@ func NewAdminCmds(c *Client) []*cobra.Command {
 			use: "groups", short: "Manage permission groups and their worker grants", path: "/v1/groups",
 			columns:  []string{"id", "name", "note", "users", "worker_ids"},
 			required: []string{"name"},
-			fields: []utils.Field{
+			fields: []cli.Field{
 				{Flag: "name", Key: "name", Kind: "string", Usage: "unique group name"},
 				{Flag: "note", Key: "note", Kind: "string", Usage: "free-form note"},
 			},
@@ -462,7 +463,7 @@ func NewAdminCmds(c *Client) []*cobra.Command {
 		},
 	}
 
-	settingsFields := []utils.Field{
+	settingsFields := []cli.Field{
 		{Flag: "derpmap-token", Key: "derpmap_token", Kind: "string", Usage: "token protecting /derpmap/* (empty = public)"},
 		{Flag: "omit-default-regions", Key: "omit_default_regions", Kind: "bool", Usage: "set OmitDefaultRegions in generated maps"},
 	}
@@ -470,7 +471,7 @@ func NewAdminCmds(c *Client) []*cobra.Command {
 	settingsSet := &cobra.Command{
 		Use: "set", Short: "Change settings", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			body, err := (utils.CLI{}).Collect(cmd, settingsFields)
+			body, err := cli.Collect(cmd, settingsFields)
 			if err != nil {
 				return err
 			}
@@ -478,36 +479,36 @@ func NewAdminCmds(c *Client) []*cobra.Command {
 			return c.Run(cmd, http.MethodPut, "/v1/settings", nil, body, nil)
 		},
 	}
-	(utils.CLI{}).Bind(settingsSet, settingsFields)
+	cli.Bind(settingsSet, settingsFields)
 
 	settings.AddCommand(settingsGet, settingsSet)
 
 	cmds := make([]*cobra.Command, 0, 6+len(resources))
 	cmds = append(cmds,
 		settings,
-		c.Simple("derpmap", "Print the generated DERP map", "/v1/derpmap", "", nil, utils.Query{Flag: "format", Usage: "tailscale, headscale or headscale-yaml"}),
+		c.Simple("derpmap", "Print the generated DERP map", "/v1/derpmap", "", nil, cli.QueryField{Flag: "format", Usage: "tailscale, headscale or headscale-yaml"}),
 		c.Simple("overview", "Show a summary of workers, users, devices and traffic", "/v1/overview", "", nil),
 		c.Simple("connections", "List live connections", "/v1/connections", "",
 			[]string{"worker_name", "device_id", "device_name", "user_name", "node_key", "transport", "remote", "started_at", "up", "down"},
-			utils.Query{Flag: "worker-id", Usage: "filter by worker ID"},
-			utils.Query{Flag: "user-id", Usage: "filter by user ID"},
-			utils.Query{Flag: "device-id", Usage: "filter by device ID"},
+			cli.QueryField{Flag: "worker-id", Usage: "filter by worker ID"},
+			cli.QueryField{Flag: "user-id", Usage: "filter by user ID"},
+			cli.QueryField{Flag: "device-id", Usage: "filter by device ID"},
 		),
 		c.Simple("sessions", "List finished sessions", "/v1/sessions", "",
 			[]string{"id", "worker_name", "device_name", "user_name", "transport", "remote", "started_at", "ended_at", "up", "down", "reason"},
-			utils.Query{Flag: "worker-id", Usage: "filter by worker ID"},
-			utils.Query{Flag: "user-id", Usage: "filter by user ID"},
-			utils.Query{Flag: "device-id", Usage: "filter by device ID"},
-			utils.Query{Flag: "limit", Usage: "maximum number of rows"},
-			utils.Query{Flag: "offset", Usage: "rows to skip"},
+			cli.QueryField{Flag: "worker-id", Usage: "filter by worker ID"},
+			cli.QueryField{Flag: "user-id", Usage: "filter by user ID"},
+			cli.QueryField{Flag: "device-id", Usage: "filter by device ID"},
+			cli.QueryField{Flag: "limit", Usage: "maximum number of rows"},
+			cli.QueryField{Flag: "offset", Usage: "rows to skip"},
 		),
 		c.Simple("stats", "Show traffic statistics", "/v1/stats/traffic", "totals", []string{"id", "name", "up", "down"},
-			utils.Query{Flag: "protocol", Usage: "derp or relay"},
-			utils.Query{Flag: "group-by", Usage: "user, device, worker or total"},
-			utils.Query{Flag: "granularity", Usage: "hour or day"},
-			utils.Query{Flag: "from", Usage: "start time (RFC 3339)"},
-			utils.Query{Flag: "to", Usage: "end time (RFC 3339)"},
-			utils.Query{Flag: "id", Usage: "only this user/device/worker ID"},
+			cli.QueryField{Flag: "protocol", Usage: "derp or relay"},
+			cli.QueryField{Flag: "group-by", Usage: "user, device, worker or total"},
+			cli.QueryField{Flag: "granularity", Usage: "hour or day"},
+			cli.QueryField{Flag: "from", Usage: "start time (RFC 3339)"},
+			cli.QueryField{Flag: "to", Usage: "end time (RFC 3339)"},
+			cli.QueryField{Flag: "id", Usage: "only this user/device/worker ID"},
 		),
 	)
 

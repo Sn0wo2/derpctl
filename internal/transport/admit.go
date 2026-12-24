@@ -1,0 +1,56 @@
+package transport
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"sync"
+
+	"tailscale.com/tailcfg"
+)
+
+const AdmitScheme = "derpctl-admit"
+
+var installAdmit = sync.OnceValue(func() error {
+	t, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return fmt.Errorf("http.DefaultTransport is %T, not *http.Transport", http.DefaultTransport)
+	}
+
+	t.RegisterProtocol(AdmitScheme, Admitter{})
+
+	return nil
+})
+
+// InstallAdmitTransport registers the in-process admission protocol used by
+// tailscale.com/derp/derpserver, which calls http.DefaultClient.Do directly.
+func InstallAdmitTransport() error { return installAdmit() }
+
+type (
+	Admitter struct{}
+	ConnKey  struct{}
+)
+
+func (Admitter) RoundTrip(req *http.Request) (*http.Response, error) {
+	defer func() { _ = req.Body.Close() }()
+
+	admit, ok := req.Context().Value(ConnKey{}).(func(string) bool)
+	if !ok {
+		return nil, errors.New("admission request without connection")
+	}
+
+	var in tailcfg.DERPAdmitClientRequest
+	if err := json.NewDecoder(req.Body).Decode(&in); err != nil {
+		return nil, err
+	}
+
+	body, err := json.Marshal(tailcfg.DERPAdmitClientResponse{Allow: admit(in.NodePublic.String())})
+	if err != nil {
+		return nil, err
+	}
+
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(body))}, nil
+}
