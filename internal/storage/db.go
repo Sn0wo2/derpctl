@@ -1,8 +1,7 @@
-package db
+package storage
 
 import (
 	"cmp"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -11,6 +10,7 @@ import (
 
 	"github.com/Sn0wo2/agnosco"
 	"github.com/glebarez/sqlite"
+	"github.com/samber/lo"
 	"github.com/veynu/nodus"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -60,59 +60,14 @@ func Open(app *nodus.Context, dsn string) (*gorm.DB, error) {
 	return database, nil
 }
 
-type Page struct {
-	Limit, Offset int
-	Search        string
-	SearchColumns []string
-	Order         string
-	Scope         func(*gorm.DB) *gorm.DB
-}
-
-var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
-
-const usageBatch = 50
-
-func List[T, V any](database *gorm.DB, p Page, view func([]T) ([]V, error)) ([]V, int64, error) {
-	q := database.Model(new(T))
-	if p.Scope != nil {
-		q = p.Scope(q)
-	}
-
-	if s := strings.TrimSpace(p.Search); s != "" && len(p.SearchColumns) > 0 {
-		conds := make([]string, len(p.SearchColumns))
-		for i, column := range p.SearchColumns {
-			conds[i] = column + ` LIKE ? ESCAPE '\'`
-		}
-
-		q = q.Where("("+strings.Join(conds, " OR ")+")", slices.Repeat([]any{"%" + likeEscaper.Replace(s) + "%"}, len(p.SearchColumns))...)
-	}
-
-	q = q.Session(&gorm.Session{})
-
-	var total int64
-	if err := q.Count(&total).Error; err != nil {
-		return nil, 0, err
-	}
-
-	var rows []T
-	if err := q.Order(p.Order).Limit(p.Limit).Offset(p.Offset).Find(&rows).Error; err != nil {
-		return nil, 0, err
-	}
-
-	views, err := view(rows)
-	if err != nil {
-		return nil, 0, err
-	}
-
-	return views, total, nil
-}
-
 func FindIn[T any, K cmp.Ordered](database *gorm.DB, column string, keys []K, columns ...string) ([]T, error) {
 	q := database.Session(&gorm.Session{})
 
 	var out []T
 
-	for chunk := range slices.Chunk(slices.Compact(slices.Sorted(slices.Values(keys))), 500) {
+	keys = slices.Clone(keys)
+	slices.Sort(keys)
+	for chunk := range slices.Chunk(slices.Compact(keys), 500) {
 		query := q
 		if len(columns) > 0 {
 			query = query.Select(columns)
@@ -127,23 +82,6 @@ func FindIn[T any, K cmp.Ordered](database *gorm.DB, column string, keys []K, co
 	}
 
 	return out, nil
-}
-
-func Project[T, V any](in []T) ([]V, error) {
-	if in == nil {
-		return []V{}, nil
-	}
-
-	data, err := json.Marshal(in)
-	if err != nil {
-		return nil, err
-	}
-
-	var out []V
-
-	err = json.Unmarshal(data, &out)
-
-	return out, err
 }
 
 func Free(database *gorm.DB, model any, id uint, column string, value any, what string) error {
@@ -173,42 +111,14 @@ func Require[T any](database *gorm.DB, id *uint, name string) error {
 }
 
 func Counts(database *gorm.DB, column string, ids []uint) (map[uint]int64, error) {
-	var rows []struct {
+	type count struct {
 		ID uint
 		N  int64
 	}
+	var rows []count
 	if err := database.Where(column+" IN ?", ids).Group(column).Select(column + " AS id, COUNT(*) AS n").Scan(&rows).Error; err != nil {
 		return nil, err
 	}
 
-	out := make(map[uint]int64, len(rows))
-	for _, row := range rows {
-		out[row.ID] = row.N
-	}
-
-	return out, nil
-}
-
-func ApplyDeltas(database *gorm.DB, table, ddl string, width int, rows [][]any, update string) error {
-	if len(rows) == 0 {
-		return nil
-	}
-
-	if err := database.Exec("CREATE TEMP TABLE IF NOT EXISTS " + table + " (" + ddl + ")").Error; err != nil {
-		return err
-	}
-
-	if err := database.Exec("DELETE FROM " + table).Error; err != nil {
-		return err
-	}
-
-	pattern := "(" + strings.Repeat("?,", width-1) + "?),"
-	for chunk := range slices.Chunk(rows, usageBatch) {
-		sql := "INSERT INTO " + table + " VALUES " + strings.TrimSuffix(strings.Repeat(pattern, len(chunk)), ",")
-		if err := database.Exec(sql, slices.Concat(chunk...)...).Error; err != nil {
-			return err
-		}
-	}
-
-	return database.Exec(update).Error
+	return lo.Associate(rows, func(row count) (uint, int64) { return row.ID, row.N }), nil
 }

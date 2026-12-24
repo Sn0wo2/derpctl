@@ -5,49 +5,27 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/Sn0wo2/caelum"
-	"github.com/Sn0wo2/derpctl/internal/common/db"
-	nodekey "github.com/Sn0wo2/derpctl/internal/common/key"
+	"github.com/Sn0wo2/derpctl/internal/common"
 	"github.com/Sn0wo2/derpctl/internal/storage"
 	"github.com/Sn0wo2/derpctl/internal/wire"
-	"github.com/prometheus/client_golang/prometheus"
+	"github.com/samber/lo"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
 const insertBatch, lookupBatch = 16, 500
 
-type AccountingConfig struct {
-	HourlyRetention time.Duration
-	DailyRetention  time.Duration
-}
-
 type Accounting struct {
-	db          *gorm.DB
-	cfg         AccountingConfig
-	live        *LiveRegistry
-	changed     func()
-	workerLocks [64]sync.Mutex
-	records     *prometheus.CounterVec
-	duplicates  prometheus.Counter
-}
-
-func NewAccounting(database *gorm.DB, cfg AccountingConfig, live *LiveRegistry, changed func(), reg prometheus.Registerer) *Accounting {
-	records := prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "derpctl_ingest_records_total", Help: "Ledger records applied by the hub, by kind.",
-	}, []string{"kind"})
-	duplicates := prometheus.NewCounter(prometheus.CounterOpts{
-		Name: "derpctl_ingest_duplicate_records_total", Help: "Ledger records ignored because their sequence number was already applied.",
-	})
-
-	records.WithLabelValues(wire.KindTraffic)
-	records.WithLabelValues(wire.KindSession)
-	reg.MustRegister(records, duplicates)
-
-	return &Accounting{db: database, cfg: cfg, live: live, changed: changed, records: records, duplicates: duplicates}
+	DB                              *gorm.DB
+	HourlyRetention, DailyRetention time.Duration
+	Registry                        *LiveRegistry
+	NotifyChange                    func()
+	workerLocks                     [64]sync.Mutex
 }
 
 func getOrNew[K comparable, V any](m map[K]*V, key K) *V {
@@ -76,11 +54,8 @@ var (
 )
 
 type IngestResult struct {
-	acked      int64
-	traffic    int
-	sessions   int
-	duplicates int
-	crossed    bool
+	acked   int64
+	crossed bool
 }
 
 type (
@@ -111,7 +86,6 @@ type Aggregate struct {
 	hourly   map[RollupKey]*Rollup
 	daily    map[RollupKey]*Rollup
 	sessions []storage.Session
-	traffic  int
 	unknown  int
 }
 
@@ -127,7 +101,7 @@ func (a *Accounting) Ingest(ctx context.Context, workerID uint, addr string, rep
 
 	var res IngestResult
 
-	err := a.db.WithContext(ctx).Transaction(func(tx *gorm.DB) (err error) {
+	err := a.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) (err error) {
 		res, err = a.Apply(tx, workerID, addr, rep, time.Now().UTC())
 
 		return err
@@ -136,13 +110,10 @@ func (a *Accounting) Ingest(ctx context.Context, workerID uint, addr string, rep
 		return 0, err
 	}
 
-	a.records.WithLabelValues(wire.KindTraffic).Add(float64(res.traffic))
-	a.records.WithLabelValues(wire.KindSession).Add(float64(res.sessions))
-	a.duplicates.Add(float64(res.duplicates))
-	a.live.Record(workerID, rep.Conns)
+	a.Registry.Record(workerID, rep.Conns)
 
 	if res.crossed {
-		a.changed()
+		a.NotifyChange()
 	}
 
 	return res.acked, nil
@@ -166,7 +137,7 @@ func (a *Accounting) Apply(tx *gorm.DB, workerID uint, addr string, rep *wire.Re
 		}
 	}
 
-	res := IngestResult{acked: acked, duplicates: len(rep.Records) - len(fresh)}
+	res := IngestResult{acked: acked}
 
 	var reset int
 
@@ -178,7 +149,7 @@ func (a *Accounting) Apply(tx *gorm.DB, workerID uint, addr string, rep *wire.Re
 	}
 
 	for i := range fresh {
-		fresh[i].NodeKey, _ = nodekey.Normalize(fresh[i].NodeKey)
+		fresh[i].NodeKey, _ = common.NormalizeNodeKey(fresh[i].NodeKey)
 	}
 
 	byKey, owners, err := Lookup(tx, fresh)
@@ -188,7 +159,6 @@ func (a *Accounting) Apply(tx *gorm.DB, workerID uint, addr string, rep *wire.Re
 
 	agg := a.Aggregate(workerID, fresh, byKey, owners, now)
 
-	res.traffic, res.sessions = agg.traffic, len(agg.sessions)
 	if agg.unknown > 0 {
 		_ = caelum.Warn("ignored report records of unknown kind", caelum.Uint("worker", workerID), caelum.Int("count", agg.unknown))
 	}
@@ -212,7 +182,31 @@ func (a *Accounting) Apply(tx *gorm.DB, workerID uint, addr string, rep *wire.Re
 		res.crossed = res.crossed || PushedOver(usage.device.Limits, usage.device.Usage, usage.Delta)
 	}
 
-	if err := db.ApplyDeltas(tx, "device_delta", "id INTEGER PRIMARY KEY, up INTEGER NOT NULL, down INTEGER NOT NULL, seen TEXT", 4, devices,
+	applyDeltas := func(table, ddl string, width int, rows [][]any, update string) error {
+		if len(rows) == 0 {
+			return nil
+		}
+
+		if err := tx.Exec("CREATE TEMP TABLE IF NOT EXISTS " + table + " (" + ddl + ")").Error; err != nil {
+			return err
+		}
+
+		if err := tx.Exec("DELETE FROM " + table).Error; err != nil {
+			return err
+		}
+
+		pattern := "(" + strings.Repeat("?,", width-1) + "?),"
+		for chunk := range slices.Chunk(rows, 50) {
+			sql := "INSERT INTO " + table + " VALUES " + strings.TrimSuffix(strings.Repeat(pattern, len(chunk)), ",")
+			if err := tx.Exec(sql, slices.Concat(chunk...)...).Error; err != nil {
+				return err
+			}
+		}
+
+		return tx.Exec(update).Error
+	}
+
+	if err := applyDeltas("device_delta", "id INTEGER PRIMARY KEY, up INTEGER NOT NULL, down INTEGER NOT NULL, seen TEXT", 4, devices,
 		`UPDATE devices SET
 			quota_used_up = quota_used_up + d.up,
 			quota_used_down = quota_used_down + d.down,
@@ -229,7 +223,7 @@ func (a *Accounting) Apply(tx *gorm.DB, workerID uint, addr string, rep *wire.Re
 		res.crossed = res.crossed || PushedOver(usage.user.Limits, usage.user.Usage, usage.Delta)
 	}
 
-	if err := db.ApplyDeltas(tx, "user_delta", "id INTEGER PRIMARY KEY, up INTEGER NOT NULL, down INTEGER NOT NULL", 3, users,
+	if err := applyDeltas("user_delta", "id INTEGER PRIMARY KEY, up INTEGER NOT NULL, down INTEGER NOT NULL", 3, users,
 		`UPDATE users SET
 			quota_used_up = quota_used_up + d.up,
 			quota_used_down = quota_used_down + d.down,
@@ -241,23 +235,14 @@ func (a *Accounting) Apply(tx *gorm.DB, workerID uint, addr string, rep *wire.Re
 
 	res.crossed = res.crossed || reset > 0
 
-	hourly := make([]storage.TrafficHourly, 0, len(agg.hourly))
-
-	for key, d := range agg.hourly {
-		hourly = append(hourly, storage.TrafficHourly{
-			Bucket: time.Unix(key.bucket, 0).UTC(), WorkerID: workerID, DeviceID: key.device, UserID: key.user,
-			Up: d.up, Down: d.down, RelayUp: d.relay.up, RelayDown: d.relay.down,
-		})
-	}
-
-	daily := make([]storage.TrafficDaily, 0, len(agg.daily))
-
-	for key, d := range agg.daily {
-		daily = append(daily, storage.TrafficDaily{
-			Bucket: time.Unix(key.bucket, 0).UTC(), WorkerID: workerID, DeviceID: key.device, UserID: key.user,
-			Up: d.up, Down: d.down, RelayUp: d.relay.up, RelayDown: d.relay.down,
-		})
-	}
+	hourly := lo.MapToSlice(agg.hourly, func(key RollupKey, d *Rollup) storage.TrafficHourly {
+		return storage.TrafficHourly{Bucket: time.Unix(key.bucket, 0).UTC(), WorkerID: workerID, DeviceID: key.device, UserID: key.user,
+			Up: d.up, Down: d.down, RelayUp: d.relay.up, RelayDown: d.relay.down}
+	})
+	daily := lo.MapToSlice(agg.daily, func(key RollupKey, d *Rollup) storage.TrafficDaily {
+		return storage.TrafficDaily{Bucket: time.Unix(key.bucket, 0).UTC(), WorkerID: workerID, DeviceID: key.device, UserID: key.user,
+			Up: d.up, Down: d.down, RelayUp: d.relay.up, RelayDown: d.relay.down}
+	})
 
 	for _, rows := range []any{hourly, daily} {
 		if err := tx.Clauses(rollupConflict).CreateInBatches(rows, insertBatch).Error; err != nil {
@@ -279,12 +264,7 @@ func (a *Accounting) Apply(tx *gorm.DB, workerID uint, addr string, rep *wire.Re
 }
 
 func Lookup(tx *gorm.DB, recs []wire.Record) (map[string]*storage.Device, map[uint]*storage.User, error) {
-	keys := make([]string, 0, len(recs))
-	for _, rec := range recs {
-		if rec.NodeKey != "" {
-			keys = append(keys, rec.NodeKey)
-		}
-	}
+	keys := lo.FilterMap(recs, func(rec wire.Record, _ int) (string, bool) { return rec.NodeKey, rec.NodeKey != "" })
 
 	slices.Sort(keys)
 	byKey := make(map[string]*storage.Device, len(keys))
@@ -356,7 +336,6 @@ func (a *Accounting) Aggregate(workerID uint, recs []wire.Record, byKey map[stri
 		up, down := max(rec.Up, 0), max(rec.Down, 0)
 		switch rec.Kind {
 		case wire.KindTraffic:
-			agg.traffic++
 			agg.total.Add(up, down)
 
 			if dev != nil {
@@ -375,7 +354,7 @@ func (a *Accounting) Aggregate(workerID uint, recs []wire.Record, byKey map[stri
 				usage.Add(up, down)
 			}
 
-			if b, ok := BucketOf(at, now, a.cfg.HourlyRetention, time.Hour); ok {
+			if b, ok := BucketOf(at, now, a.HourlyRetention, time.Hour); ok {
 				bucket := getOrNew(agg.hourly, RollupKey{b, devID, userID})
 				bucket.Add(up, down)
 
@@ -384,7 +363,7 @@ func (a *Accounting) Aggregate(workerID uint, recs []wire.Record, byKey map[stri
 				}
 			}
 
-			if b, ok := BucketOf(at, now, a.cfg.DailyRetention, 24*time.Hour); ok {
+			if b, ok := BucketOf(at, now, a.DailyRetention, 24*time.Hour); ok {
 				bucket := getOrNew(agg.daily, RollupKey{b, devID, userID})
 				bucket.Add(up, down)
 

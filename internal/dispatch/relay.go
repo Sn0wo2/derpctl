@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Sn0wo2/udprelay"
 	"tailscale.com/types/key"
 
 	"github.com/Sn0wo2/derpctl/internal/transport"
@@ -25,7 +26,7 @@ type RelayGate struct {
 	UserID uint
 }
 
-func (d RelayGate) OpenRelay(nodes [2]key.NodePublic, addrs [2]netip.AddrPort) transport.Flow {
+func (d RelayGate) OpenRelay(nodes [2]key.NodePublic, addrs [2]netip.AddrPort) udprelay.Flow {
 	now := time.Now().UTC()
 
 	p := &RelayPair{d: d.Dispatcher}
@@ -45,8 +46,6 @@ func (d RelayGate) OpenRelay(nodes [2]key.NodePublic, addrs [2]netip.AddrPort) t
 
 	for _, leg := range p.legs {
 		if !d.router.Authorize(leg, leg.Key, now) {
-			d.metrics.RelayPairRejected()
-
 			return nil
 		}
 	}
@@ -58,8 +57,6 @@ func (d RelayGate) OpenRelay(nodes [2]key.NodePublic, addrs [2]netip.AddrPort) t
 	for _, leg := range p.legs {
 		d.conns[leg.ID] = leg
 	}
-
-	d.metrics.RelayPairOpened()
 
 	return p
 }
@@ -83,15 +80,11 @@ func (p *RelayPair) Forward(sender, n int) bool {
 	}
 
 	if !transport.Allow(n, a.Limits.Load(), b.Limits.Load()) {
-		p.d.metrics.RelayLimited()
-
 		return false
 	}
 
 	a.Up.Add(int64(n))
 	b.Down.Add(int64(n))
-	p.d.metrics.RelayBytes(n)
-
 	return true
 }
 
@@ -107,9 +100,6 @@ func (p *RelayPair) Close() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	d := p.d
-	d.metrics.RelayPairClosed()
-
 	reason := "closed"
 
 	for _, leg := range p.legs {
@@ -123,5 +113,5 @@ func (p *RelayPair) Close() {
 	for _, leg := range p.legs {
 		leg.Reason.CompareAndSwap(nil, &reason)
 	}
-	go d.Finish(p.legs[:]...)
+	go p.d.Finish(p.legs[:]...)
 }

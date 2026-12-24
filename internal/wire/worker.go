@@ -1,9 +1,11 @@
 package wire
 
-import "time"
+import (
+	"time"
+)
 
 const (
-	PathWorkerInfo    = "/worker/v1/info"
+	MaxRecords        = 2000
 	PathWorkerPolicy  = "/worker/v1/policy"
 	PathWorkerRecords = "/worker/v1/records"
 	PathWorkerAck     = "/worker/v1/ack"
@@ -11,9 +13,7 @@ const (
 	KindTraffic = "traffic"
 	KindSession = "session"
 
-	TransportRelay     = "relay"
-	TransportTCP       = "tcp"
-	TransportWebSocket = "websocket"
+	TransportRelay = "relay"
 )
 
 type Policy struct {

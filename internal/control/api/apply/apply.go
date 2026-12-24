@@ -4,18 +4,18 @@ import (
 	"cmp"
 	"fmt"
 	"net/netip"
+	"net/url"
 	"strings"
 	"time"
 
-	"github.com/Sn0wo2/derpctl/internal/common/db"
-	httpx "github.com/Sn0wo2/derpctl/internal/common/http"
-	nodekey "github.com/Sn0wo2/derpctl/internal/common/key"
-	netx "github.com/Sn0wo2/derpctl/internal/common/netx"
+	"github.com/Sn0wo2/derpctl/internal/common"
+	"github.com/Sn0wo2/derpctl/internal/control/api/httpx"
 	"github.com/Sn0wo2/derpctl/internal/storage"
+	"github.com/Sn0wo2/derpctl/internal/transport"
 	"github.com/Sn0wo2/derpctl/internal/wire"
 	"github.com/labstack/echo/v5"
-	"github.com/samber/lo"
 	"gorm.io/gorm"
+	"tailscale.com/util/dnsname"
 )
 
 const minRegionID = 900
@@ -30,12 +30,12 @@ var (
 
 func Limits(in wire.LimitsInput, l *storage.Limits, u *storage.Usage) error {
 	before := *l
-	l.QuotaBytes = lo.FromPtrOr(in.QuotaBytes, l.QuotaBytes)
-	l.QuotaMode = lo.FromPtrOr(in.QuotaMode, l.QuotaMode)
-	l.QuotaReset = lo.FromPtrOr(in.QuotaReset, l.QuotaReset)
-	l.QuotaResetDay = lo.FromPtrOr(in.QuotaResetDay, l.QuotaResetDay)
-	l.RateUpBps = lo.FromPtrOr(in.RateUpBps, l.RateUpBps)
-	l.RateDownBps = lo.FromPtrOr(in.RateDownBps, l.RateDownBps)
+	l.QuotaBytes = *cmp.Or(in.QuotaBytes, &l.QuotaBytes)
+	l.QuotaMode = *cmp.Or(in.QuotaMode, &l.QuotaMode)
+	l.QuotaReset = *cmp.Or(in.QuotaReset, &l.QuotaReset)
+	l.QuotaResetDay = *cmp.Or(in.QuotaResetDay, &l.QuotaResetDay)
+	l.RateUpBps = *cmp.Or(in.RateUpBps, &l.RateUpBps)
+	l.RateDownBps = *cmp.Or(in.RateDownBps, &l.RateDownBps)
 
 	*l = l.WithDefaults()
 	switch {
@@ -74,10 +74,9 @@ func Limits(in wire.LimitsInput, l *storage.Limits, u *storage.Usage) error {
 }
 
 func User(in *wire.UserInput, tx *gorm.DB, u *storage.User) error {
-	u.Name = lo.FromPtrOr(in.Name, u.Name)
-	u.Note = lo.FromPtrOr(in.Note, u.Note)
+	u.Name = strings.TrimSpace(*cmp.Or(in.Name, &u.Name))
+	u.Note = *cmp.Or(in.Note, &u.Note)
 
-	u.Name = strings.TrimSpace(u.Name)
 	if u.Name == "" {
 		return httpx.Invalid("name is required")
 	}
@@ -86,15 +85,10 @@ func User(in *wire.UserInput, tx *gorm.DB, u *storage.User) error {
 		var id *uint
 
 		if !in.GroupID.IsNull() {
-			v, err := in.GroupID.Get()
-			if err != nil {
-				return err
-			}
-
-			id = &v
+			id = new(in.GroupID.MustGet())
 		}
 
-		if err := db.Require[storage.Group](tx, id, "group_id"); err != nil {
+		if err := storage.Require[storage.Group](tx, id, "group_id"); err != nil {
 			return err
 		}
 
@@ -105,13 +99,7 @@ func User(in *wire.UserInput, tx *gorm.DB, u *storage.User) error {
 		if in.ExpiresAt.IsNull() {
 			u.ExpiresAt = nil
 		} else {
-			t, err := in.ExpiresAt.Get()
-			if err != nil {
-				return err
-			}
-
-			utc := t.UTC()
-			u.ExpiresAt = &utc
+			u.ExpiresAt = new(in.ExpiresAt.MustGet().UTC())
 		}
 	}
 
@@ -120,7 +108,7 @@ func User(in *wire.UserInput, tx *gorm.DB, u *storage.User) error {
 
 func Device(in *wire.DeviceInput, tx *gorm.DB, d *storage.Device) error {
 	if in.NodeKey != nil {
-		key, err := nodekey.Normalize(*in.NodeKey)
+		key, err := common.NormalizeNodeKey(*in.NodeKey)
 		if err != nil {
 			return httpx.Invalid("invalid node_key: %v", err)
 		}
@@ -130,7 +118,7 @@ func Device(in *wire.DeviceInput, tx *gorm.DB, d *storage.Device) error {
 				return httpx.Invalid("node_key can only be changed for manual devices")
 			}
 
-			if err := db.Free(tx, &storage.Device{}, d.ID, "node_key", key, "node_key"); err != nil {
+			if err := storage.Free(tx, &storage.Device{}, d.ID, "node_key", key, "node_key"); err != nil {
 				return err
 			}
 
@@ -149,36 +137,24 @@ func Device(in *wire.DeviceInput, tx *gorm.DB, d *storage.Device) error {
 		var id *uint
 
 		if !in.UserID.IsNull() {
-			v, err := in.UserID.Get()
-			if err != nil {
-				return err
-			}
-
-			id = &v
+			id = new(in.UserID.MustGet())
 		}
 
-		if err := db.Require[storage.User](tx, id, "user_id"); err != nil {
+		if err := storage.Require[storage.User](tx, id, "user_id"); err != nil {
 			return err
 		}
 
 		d.UserID = id
 	}
 
-	d.Name = lo.FromPtrOr(in.Name, d.Name)
-	d.Note = lo.FromPtrOr(in.Note, d.Note)
-	d.Name = strings.TrimSpace(d.Name)
+	d.Name = strings.TrimSpace(*cmp.Or(in.Name, &d.Name))
+	d.Note = *cmp.Or(in.Note, &d.Note)
 
 	if in.ExpiresAt.IsSpecified() {
 		if in.ExpiresAt.IsNull() {
 			d.ExpiresAt = nil
 		} else {
-			t, err := in.ExpiresAt.Get()
-			if err != nil {
-				return err
-			}
-
-			utc := t.UTC()
-			d.ExpiresAt = &utc
+			d.ExpiresAt = new(in.ExpiresAt.MustGet().UTC())
 		}
 	}
 
@@ -186,39 +162,48 @@ func Device(in *wire.DeviceInput, tx *gorm.DB, d *storage.Device) error {
 }
 
 func Group(in *wire.GroupInput, tx *gorm.DB, g *storage.Group) error {
-	g.Name = lo.FromPtrOr(in.Name, g.Name)
-	g.Note = lo.FromPtrOr(in.Note, g.Note)
+	g.Name = strings.TrimSpace(*cmp.Or(in.Name, &g.Name))
+	g.Note = *cmp.Or(in.Note, &g.Note)
 
-	g.Name = strings.TrimSpace(g.Name)
 	if g.Name == "" {
 		return httpx.Invalid("name is required")
 	}
 
-	return db.Free(tx, &storage.Group{}, g.ID, "name", g.Name, "group name")
+	return storage.Free(tx, &storage.Group{}, g.ID, "name", g.Name, "group name")
 }
 
 func Worker(in *wire.WorkerInput, tx *gorm.DB, w *storage.Worker) error {
-	w.Name = lo.FromPtrOr(in.Name, w.Name)
-	w.Enabled = lo.FromPtrOr(in.Enabled, w.Enabled)
-	w.APIURL = lo.FromPtrOr(in.APIURL, w.APIURL)
-	w.APIToken = lo.FromPtrOr(in.APIToken, w.APIToken)
-	w.RegionID = lo.FromPtrOr(in.RegionID, w.RegionID)
-	w.RegionCode = lo.FromPtrOr(in.RegionCode, w.RegionCode)
-	w.RegionName = lo.FromPtrOr(in.RegionName, w.RegionName)
-	w.HostName = lo.FromPtrOr(in.HostName, w.HostName)
-	w.IPv4 = lo.FromPtrOr(in.IPv4, w.IPv4)
-	w.IPv6 = lo.FromPtrOr(in.IPv6, w.IPv6)
-	w.STUNPort = lo.FromPtrOr(in.STUNPort, w.STUNPort)
-	w.DERPPort = lo.FromPtrOr(in.DERPPort, w.DERPPort)
-	w.STUNOnly = lo.FromPtrOr(in.STUNOnly, w.STUNOnly)
-	w.CanPort80 = lo.FromPtrOr(in.CanPort80, w.CanPort80)
-	w.CertName = lo.FromPtrOr(in.CertName, w.CertName)
-	w.InsecureForTests = lo.FromPtrOr(in.InsecureForTests, w.InsecureForTests)
+	w.Name = *cmp.Or(in.Name, &w.Name)
+	w.Enabled = *cmp.Or(in.Enabled, &w.Enabled)
+	w.APIURL = *cmp.Or(in.APIURL, &w.APIURL)
+	w.APIToken = *cmp.Or(in.APIToken, &w.APIToken)
+	w.RegionID = *cmp.Or(in.RegionID, &w.RegionID)
+	w.RegionCode = *cmp.Or(in.RegionCode, &w.RegionCode)
+	w.RegionName = *cmp.Or(in.RegionName, &w.RegionName)
+	w.HostName = *cmp.Or(in.HostName, &w.HostName)
+	w.IPv4 = *cmp.Or(in.IPv4, &w.IPv4)
+	w.IPv6 = *cmp.Or(in.IPv6, &w.IPv6)
+	w.STUNPort = *cmp.Or(in.STUNPort, &w.STUNPort)
+	w.DERPPort = *cmp.Or(in.DERPPort, &w.DERPPort)
+	w.STUNOnly = *cmp.Or(in.STUNOnly, &w.STUNOnly)
+	w.CanPort80 = *cmp.Or(in.CanPort80, &w.CanPort80)
+	w.CertName = *cmp.Or(in.CertName, &w.CertName)
+	w.InsecureForTests = *cmp.Or(in.InsecureForTests, &w.InsecureForTests)
 
 	return PrepareWorker(tx, w)
 }
 
 func PrepareWorker(tx *gorm.DB, w *storage.Worker) error {
+	validIP := func(s string, wantVersion func(netip.Addr) bool) bool {
+		if s == "" || s == "none" {
+			return true
+		}
+
+		addr, err := netip.ParseAddr(s)
+
+		return err == nil && wantVersion(addr)
+	}
+
 	for _, field := range []*string{&w.Name, &w.HostName, &w.IPv4, &w.IPv6, &w.RegionCode, &w.RegionName, &w.CertName, &w.APIURL, &w.APIToken} {
 		*field = strings.TrimSpace(*field)
 	}
@@ -239,31 +224,34 @@ func PrepareWorker(tx *gorm.DB, w *storage.Worker) error {
 		w.RegionID = next
 	}
 
+	_, ipErr := netip.ParseAddr(w.HostName)
+	apiURL, urlErr := url.Parse(w.APIURL)
+	validHTTP := urlErr == nil && apiURL.Host != "" && (apiURL.Scheme == "http" || apiURL.Scheme == "https")
 	switch {
 	case w.Name == "":
 		return httpx.Invalid("name is required")
-	case !netx.ValidHost(w.HostName):
+	case ipErr != nil && (len(w.HostName) > 253 || strings.HasPrefix(w.HostName, ".") || dnsname.ValidHostname(w.HostName) != nil):
 		return httpx.Invalid("hostname is required and must be a bare DNS name or IP address, without a port")
 	case w.RegionID < minRegionID:
 		return httpx.Invalid("region_id must be >= %d", minRegionID)
-	case !netx.ValidIP(w.IPv4, netip.Addr.Is4):
+	case !validIP(w.IPv4, netip.Addr.Is4):
 		return httpx.Invalid(`ipv4 must be an IPv4 address or "none"`)
-	case !netx.ValidIP(w.IPv6, netip.Addr.Is6):
+	case !validIP(w.IPv6, netip.Addr.Is6):
 		return httpx.Invalid(`ipv6 must be an IPv6 address or "none"`)
 	case w.STUNPort < -1 || w.STUNPort > 65535:
 		return httpx.Invalid("stun_port must be -1 (disabled), 0 (default 3478) or a port number")
 	case w.DERPPort < 0 || w.DERPPort > 65535:
 		return httpx.Invalid("derp_port must be 0 (default 443) or a port number")
-	case !netx.ValidAPIURL(w.APIURL):
+	case w.APIURL != "" && transport.UnixPath(w.APIURL) == "" && !validHTTP:
 		return httpx.Invalid("api_url must be an http(s) URL or unix:/path")
 	}
 
 	w.RegionCode = cmp.Or(w.RegionCode, fmt.Sprintf("derpctl-%d", w.RegionID))
-	if err := db.Free(tx, &storage.Worker{}, w.ID, "name", w.Name, "worker name"); err != nil {
+	if err := storage.Free(tx, &storage.Worker{}, w.ID, "name", w.Name, "worker name"); err != nil {
 		return err
 	}
 
-	return db.Free(tx, &storage.Worker{}, w.ID, "region_id", w.RegionID, "region_id")
+	return storage.Free(tx, &storage.Worker{}, w.ID, "region_id", w.RegionID, "region_id")
 }
 
 func Act[T any](db *gorm.DB, c *echo.Context, action string) error {
@@ -283,7 +271,7 @@ func Act[T any](db *gorm.DB, c *echo.Context, action string) error {
 		case res.Error != nil:
 			return res.Error
 		case res.RowsAffected == 0:
-			return httpx.NotFound()
+			return httpx.ErrNotFound
 		}
 
 		return nil
@@ -312,6 +300,6 @@ func Act[T any](db *gorm.DB, c *echo.Context, action string) error {
 			})
 		}
 
-		return httpx.Internal()
+		return httpx.ErrInternal
 	})
 }

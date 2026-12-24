@@ -5,7 +5,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/Sn0wo2/derpctl/internal/common/db"
+	"github.com/Sn0wo2/derpctl/internal/storage"
 	"github.com/Sn0wo2/derpctl/internal/wire"
 	"github.com/veynu/nodus"
 	"gorm.io/gorm"
@@ -33,27 +33,13 @@ type Record struct {
 	Reason    string
 }
 
-func (r Record) Wire() wire.Record {
-	return wire.Record{
-		Transport: r.Transport, Seq: r.Seq, Kind: r.Kind, At: r.At, NodeKey: r.NodeKey,
-		Up: r.Up, Down: r.Down, ConnID: r.ConnID, Remote: r.Remote, StartedAt: r.StartedAt, Reason: r.Reason,
-	}
-}
-
-func FromWire(r wire.Record) Record {
-	return Record{
-		Transport: r.Transport, Seq: r.Seq, Kind: r.Kind, At: r.At, NodeKey: r.NodeKey,
-		Up: r.Up, Down: r.Down, ConnID: r.ConnID, Remote: r.Remote, StartedAt: r.StartedAt, Reason: r.Reason,
-	}
-}
-
 type Ledger struct {
 	database *gorm.DB
-	streamID string
+	StreamID string
 }
 
 func OpenLedger(app *nodus.Context, path string) (*Ledger, error) {
-	database, err := db.Open(app, "sqlite://"+path)
+	database, err := storage.Open(app, "sqlite://"+path)
 	if err != nil {
 		return nil, err
 	}
@@ -67,20 +53,16 @@ func OpenLedger(app *nodus.Context, path string) (*Ledger, error) {
 		return nil, err
 	}
 
-	l := &Ledger{database: database, streamID: m.Value}
-	if l.streamID == "" {
-		l.streamID = rand.Text()
-		if err = l.database.Clauses(clause.OnConflict{UpdateAll: true}).Create(&Meta{Key: metaStreamID, Value: l.streamID}).Error; err != nil {
+	l := &Ledger{database: database, StreamID: m.Value}
+	if l.StreamID == "" {
+		l.StreamID = rand.Text()
+		if err = l.database.Clauses(clause.OnConflict{UpdateAll: true}).Create(&Meta{Key: metaStreamID, Value: l.StreamID}).Error; err != nil {
 			return nil, err
 		}
 	}
 
 	return l, nil
 }
-
-func (l *Ledger) StreamID() string { return l.streamID }
-
-func (l *Ledger) DB() *gorm.DB { return l.database }
 
 func (l *Ledger) Append(recs []wire.Record) error {
 	if len(recs) == 0 {
@@ -105,7 +87,7 @@ func (l *Ledger) Append(recs []wire.Record) error {
 		rows := make([]Record, len(recs))
 		for i := range recs {
 			recs[i].Seq = next + int64(i)
-			rows[i] = FromWire(recs[i])
+			rows[i] = Record(recs[i])
 		}
 
 		if err := tx.CreateInBatches(rows, 200).Error; err != nil {
@@ -124,7 +106,7 @@ func (l *Ledger) Read(limit int) ([]wire.Record, error) {
 
 	out := make([]wire.Record, len(rows))
 	for i := range rows {
-		out[i] = rows[i].Wire()
+		out[i] = wire.Record(rows[i])
 	}
 
 	return out, nil
@@ -132,14 +114,4 @@ func (l *Ledger) Read(limit int) ([]wire.Record, error) {
 
 func (l *Ledger) Ack(seq int64) error {
 	return l.database.Where("seq <= ?", seq).Delete(&Record{}).Error
-}
-
-func (l *Ledger) Pending() (int64, error) {
-	var n int64
-
-	if err := l.database.Model(&Record{}).Count(&n).Error; err != nil {
-		return 0, err
-	}
-
-	return n, nil
 }

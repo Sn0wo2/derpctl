@@ -16,14 +16,12 @@ import (
 	"syscall"
 
 	"github.com/Sn0wo2/caelum"
-	"github.com/Sn0wo2/derpctl/internal/common/cli"
-	netx "github.com/Sn0wo2/derpctl/internal/common/netx"
 	"github.com/Sn0wo2/derpctl/internal/core"
 	"github.com/Sn0wo2/derpctl/internal/outbound"
 	"github.com/Sn0wo2/derpctl/internal/storage"
+	"github.com/Sn0wo2/derpctl/internal/transport"
 	"github.com/Sn0wo2/ordo"
 	"github.com/Sn0wo2/ordo/format/env"
-	"github.com/prometheus/client_golang/prometheus"
 	"github.com/spf13/cobra"
 	"github.com/veynu/nodus"
 	"github.com/veynu/nodus/lifecycle"
@@ -50,15 +48,19 @@ func main() {
 
 	c := &snap.Value
 
-	var logLevel, logFormat, logFile string
+	var logLevel string
 
 	root := &cobra.Command{
-		Use:           "derpctl",
-		Short:         "Self-hosted DERP server and manager for Tailscale and Headscale",
-		SilenceUsage:  true,
-		SilenceErrors: true,
+		Use:               "derpctl",
+		Short:             "Self-hosted DERP server and manager for Tailscale and Headscale",
+		CompletionOptions: cobra.CompletionOptions{DisableDefaultCmd: true},
+		SilenceUsage:      true,
+		SilenceErrors:     true,
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
-			if err := cli.Env(cmd.Root().PersistentFlags(), "DERPCTL_"); err != nil {
+			if cmd.Name() == cobra.ShellCompRequestCmd {
+				return fmt.Errorf("unknown command %q", cmd.CalledAs())
+			}
+			if err := applyEnv(cmd.Root().PersistentFlags(), "DERPCTL_"); err != nil {
 				return err
 			}
 
@@ -66,10 +68,7 @@ func main() {
 			cfg.Filter = strings.ToLower(cmp.Or(logLevel, "info"))
 			cfg.CallerSkip = 2
 
-			cfg.Writers = []caelum.Writer{{Format: caelum.Format(strings.ToLower(cmp.Or(logFormat, "compact"))), Target: caelum.WriterTargetStderr}}
-			if logFile != "" {
-				cfg.Writers = append(cfg.Writers, caelum.Writer{Format: caelum.FormatJSON, Target: caelum.WriterTargetFile, File: &caelum.FileConfig{Path: logFile, Rotation: caelum.RotationNone}})
-			}
+			cfg.Writers[0].Target = caelum.WriterTargetStderr
 
 			if _, err := caelum.Init(cfg); err != nil {
 				return err
@@ -79,14 +78,10 @@ func main() {
 				return err
 			}
 
-			_, err := app.Provide(prometheus.NewRegistry())
-
-			return err
+			return nil
 		},
 	}
 	root.PersistentFlags().StringVar(&logLevel, "log-level", "info", "log level: error, warn, info, debug, trace")
-	root.PersistentFlags().StringVar(&logFormat, "log-format", "compact", "console log format: compact, pretty, json")
-	root.PersistentFlags().StringVar(&logFile, "log-file", "", "also write JSON logs to this file")
 
 	run := func(plugins ...nodus.Plugin) error {
 		for _, p := range plugins {
@@ -108,7 +103,7 @@ func main() {
 		Short: "Run the manager: REST API, DERP map and worker control",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if err := cli.Env(cmd.Flags(), "DERPCTL_MANAGER_"); err != nil {
+			if err := applyEnv(cmd.Flags(), "DERPCTL_MANAGER_"); err != nil {
 				return err
 			}
 
@@ -132,7 +127,7 @@ func main() {
 		Short: "Run a DERP + STUN worker, optionally controlled by a manager",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if err := cli.Env(cmd.Flags(), "DERPCTL_WORKER_"); err != nil {
+			if err := applyEnv(cmd.Flags(), "DERPCTL_WORKER_"); err != nil {
 				return err
 			}
 
@@ -148,8 +143,8 @@ func main() {
 	}
 	workerFlags := workerCmd.Flags()
 	workerFlags.StringVar(&wcfg.DataDir, "data-dir", "derpctl-worker", "directory for the DERP key, ledger and policy cache")
-	workerFlags.StringVar(&wcfg.Listen, "listen", "127.0.0.1:8081", "DERP listen address, host:port or unix:/path (plain HTTP, put a TLS reverse proxy in front)")
-	workerFlags.StringVar(&wcfg.APIToken, "api-token", "", "optional bearer token for /worker/v1 API and /metrics; both disabled if empty")
+	workerFlags.StringVar(&wcfg.Listen, "listen", core.DefaultWorkerConfig.Listen, "DERP listen address, host:port or unix:/path (plain HTTP, put a TLS reverse proxy in front)")
+	workerFlags.StringVar(&wcfg.APIToken, "api-token", "", "bearer token for /worker/v1 API (empty disables the API)")
 	bindWorkerFlags(workerFlags, &wcfg)
 
 	var (
@@ -164,7 +159,7 @@ func main() {
 		Short: "Run the manager and one embedded DERP + STUN worker in a single process",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if err := cli.Env(cmd.Flags(), "DERPCTL_MANAGER_", "DERPCTL_WORKER_"); err != nil {
+			if err := applyEnv(cmd.Flags(), "DERPCTL_MANAGER_", "DERPCTL_WORKER_"); err != nil {
 				return err
 			}
 
@@ -200,8 +195,8 @@ func main() {
 			m := core.NewManager(acfg)
 			register := nodus.Func(func(*nodus.Context) error {
 				spec.APIURL, spec.APIToken = awcfg.Listen, awcfg.APIToken
-				if !netx.IsUnix(awcfg.Listen) {
-					host, port, _ := net.SplitHostPort(w.Addr())
+				if transport.UnixPath(awcfg.Listen) == "" {
+					host, port, _ := net.SplitHostPort(w.Addr.String())
 					if ip, err := netip.ParseAddr(host); err != nil || ip.IsUnspecified() {
 						host = "127.0.0.1"
 					}
@@ -218,7 +213,7 @@ func main() {
 	allFlags := allInOneCmd.Flags()
 	allFlags.StringVar(&dataDir, "data-dir", "derpctl-data", "directory for the database and the embedded worker state")
 	bindManagerFlags(allFlags, &acfg, "")
-	allFlags.StringVar(&awcfg.Listen, "derp-listen", "127.0.0.1:8081", "DERP listen address of the embedded worker, host:port or unix:/path (plain HTTP, put a TLS reverse proxy in front)")
+	allFlags.StringVar(&awcfg.Listen, "derp-listen", core.DefaultWorkerConfig.Listen, "DERP listen address of the embedded worker, host:port or unix:/path (plain HTTP, put a TLS reverse proxy in front)")
 	bindWorkerFlags(allFlags, &awcfg)
 	allFlags.StringVar(&spec.HostName, "hostname", "", "public hostname or IP clients connect to, as advertised in the DERP map (required)")
 	allFlags.IntVar(&spec.RegionID, "region-id", 0, "DERP region id (>= 900; 0 picks the lowest free one)")

@@ -1,14 +1,14 @@
 package control
 
 import (
+	"bytes"
 	"context"
 	"errors"
-	"net/http"
+	"fmt"
 	"strconv"
 	"time"
 
 	"github.com/Sn0wo2/caelum"
-	httpx "github.com/Sn0wo2/derpctl/internal/common/http"
 	"github.com/Sn0wo2/derpctl/internal/storage"
 	"github.com/Sn0wo2/derpctl/internal/transport"
 	"github.com/Sn0wo2/derpctl/internal/wire"
@@ -16,11 +16,6 @@ import (
 	"github.com/go-resty/resty/v2"
 	"github.com/veynu/nodus"
 	"gorm.io/gorm"
-)
-
-const (
-	recordsLimit = 2000
-	maxBackoff   = 30 * time.Second
 )
 
 type (
@@ -32,12 +27,6 @@ type (
 	}
 )
 
-type SyncSource interface {
-	Ingest(ctx context.Context, id uint, addr string, rep *wire.RecordsResponse) (int64, error)
-	Policy(ctx context.Context, id uint) (wire.Policy, <-chan struct{}, error)
-	Published(ctx context.Context) (<-chan struct{}, error)
-}
-
 type ControlConfig struct {
 	PullInterval   time.Duration
 	RequestTimeout time.Duration
@@ -45,12 +34,12 @@ type ControlConfig struct {
 
 type Control struct {
 	db      *gorm.DB
-	engine  SyncSource
+	engine  *Engine
 	cfg     ControlConfig
 	running map[uint]Runner
 }
 
-func NewControl(db *gorm.DB, engine SyncSource, cfg ControlConfig) *Control {
+func NewControl(db *gorm.DB, engine *Engine, cfg ControlConfig) *Control {
 	return &Control{db: db, engine: engine, cfg: cfg, running: map[uint]Runner{}}
 }
 
@@ -135,9 +124,14 @@ func (c *Control) Supervise(ctx context.Context, id uint, t Target) {
 	defer tr.CloseIdleConnections()
 
 	client := resty.New().SetBaseURL(base).SetAuthToken(t.token).SetTimeout(c.cfg.RequestTimeout).
-		SetTransport(tr).SetRedirectPolicy(resty.NoRedirectPolicy())
-	b := backoff.NewExponentialBackOff()
-	b.InitialInterval, b.RandomizationFactor, b.Multiplier, b.MaxInterval = time.Second, 0, 2, maxBackoff
+		SetTransport(tr).SetRedirectPolicy(resty.NoRedirectPolicy()).
+		OnAfterResponse(func(_ *resty.Client, resp *resty.Response) error {
+			if !resp.IsSuccess() {
+				return fmt.Errorf("%s %s: %s: %s", resp.Request.Method, resp.Request.URL, resp.Status(), bytes.TrimSpace(resp.Body()))
+			}
+			return nil
+		})
+	b := backoff.ExponentialBackOff{InitialInterval: time.Second, Multiplier: 2, MaxInterval: 30 * time.Second}
 
 	for ctx.Err() == nil {
 		changed, more, err := c.Sync(ctx, id, t.url, client)
@@ -152,9 +146,6 @@ func (c *Control) Supervise(ctx context.Context, id uint, t Target) {
 			_ = caelum.Warn("control: worker sync failed", caelum.Uint("worker", id), caelum.Err(err))
 
 			wait = b.NextBackOff()
-			if wait == backoff.Stop {
-				wait = maxBackoff
-			}
 		case more:
 			wait = 0
 
@@ -180,15 +171,15 @@ func (c *Control) Sync(ctx context.Context, id uint, addr string, client *resty.
 		more bool
 	)
 
-	errs := []error{httpx.Call(ctx, client, http.MethodGet, wire.PathWorkerRecords+"?limit="+strconv.Itoa(recordsLimit), nil, &rep)}
-	if errs[0] == nil {
-		acked, err := c.engine.Ingest(ctx, id, addr, &rep)
-
-		errs = append(errs, err)
-		if err == nil {
-			more = len(rep.Records) == recordsLimit
+	_, fetchErr := client.R().SetContext(ctx).SetQueryParam("limit", strconv.Itoa(wire.MaxRecords)).SetResult(&rep).Get(wire.PathWorkerRecords)
+	var ingestErr error
+	if fetchErr == nil {
+		var acked int64
+		acked, ingestErr = c.engine.Ingest(ctx, id, addr, &rep)
+		if ingestErr == nil {
+			more = len(rep.Records) == wire.MaxRecords
 			if len(rep.Records) > 0 && acked > 0 {
-				errs = append(errs, httpx.Call(ctx, client, http.MethodPost, wire.PathWorkerAck, wire.AckRequest{Seq: acked}, nil))
+				_, ingestErr = client.R().SetContext(ctx).SetBody(wire.AckRequest{Seq: acked}).Post(wire.PathWorkerAck)
 			}
 		}
 	}
@@ -197,9 +188,9 @@ func (c *Control) Sync(ctx context.Context, id uint, addr string, client *resty.
 	if !rep.Info.VerifyClients {
 		p.Verification = nil
 	}
-	if errs[0] == nil && err == nil && rep.Info.AppliedRevision < p.Revision {
-		err = httpx.Call(ctx, client, http.MethodPut, wire.PathWorkerPolicy, p, nil)
+	if fetchErr == nil && err == nil && rep.Info.AppliedRevision < p.Revision {
+		_, err = client.R().SetContext(ctx).SetBody(p).Put(wire.PathWorkerPolicy)
 	}
 
-	return changed, more, errors.Join(append(errs, err)...)
+	return changed, more, errors.Join(fetchErr, ingestErr, err)
 }

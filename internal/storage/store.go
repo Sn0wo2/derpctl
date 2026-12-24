@@ -8,7 +8,17 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-const SourceManual, QuotaTotal, QuotaUp, QuotaDown, ResetNone, ResetDaily, ResetWeekly, ResetMonthly, WorkerOnlineWindow = "manual", "total", "up", "down", "none", "daily", "weekly", "monthly", 30 * time.Second
+const (
+	SourceManual       = "manual"
+	QuotaTotal         = "total"
+	QuotaUp            = "up"
+	QuotaDown          = "down"
+	ResetNone          = "none"
+	ResetDaily         = "daily"
+	ResetWeekly        = "weekly"
+	ResetMonthly       = "monthly"
+	WorkerOnlineWindow = 30 * time.Second
+)
 
 type Setting struct {
 	Name  string `gorm:"primaryKey;size:64"`

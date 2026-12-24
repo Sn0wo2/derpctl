@@ -11,8 +11,7 @@ import (
 	"time"
 
 	"github.com/Sn0wo2/caelum"
-	nodekey "github.com/Sn0wo2/derpctl/internal/common/key"
-	"github.com/Sn0wo2/derpctl/internal/stats"
+	"github.com/Sn0wo2/derpctl/internal/common"
 	"github.com/Sn0wo2/derpctl/internal/transport"
 	"github.com/Sn0wo2/derpctl/internal/wire"
 	"tailscale.com/atomicfile"
@@ -36,13 +35,12 @@ type Router struct {
 	devices       map[string]Device
 	policyPath    string
 	revision      int64
-	metrics       *stats.WorkerMetrics
 	active        func() bool
 	blocked       func() bool
 }
 
-func New(policyPath string, m *stats.WorkerMetrics, active, blocked func() bool) *Router {
-	return &Router{policyPath: policyPath, metrics: m, active: active, blocked: blocked}
+func New(policyPath string, active, blocked func() bool) *Router {
+	return &Router{policyPath: policyPath, active: active, blocked: blocked}
 }
 
 func (r *Router) Revision() int64 {
@@ -145,7 +143,7 @@ func (r *Router) Authorize(c *transport.Session, nodeKey string, now time.Time) 
 func (r *Router) apply(p wire.Policy, conns map[string]*transport.Session, kick Kicker) {
 	devices := make(map[string]Device, len(p.Devices))
 	for _, d := range p.Devices {
-		k, err := nodekey.Normalize(d.NodeKey)
+		k, err := common.NormalizeNodeKey(d.NodeKey)
 		if err != nil {
 			_ = caelum.Warn("policy device skipped", caelum.String("node_key", d.NodeKey), caelum.Err(err))
 
@@ -200,5 +198,4 @@ func (r *Router) apply(p wire.Policy, conns map[string]*transport.Session, kick 
 		}
 	}
 
-	r.metrics.Policy(p.Revision, len(devices))
 }

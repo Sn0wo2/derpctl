@@ -1,10 +1,13 @@
 package wire
 
 import (
+	"encoding/json"
 	"time"
 
 	"github.com/oapi-codegen/nullable"
 )
+
+var JSONOptions = json.DefaultOptionsV1()
 
 type Optional[T any] struct{ nullable.Nullable[T] }
 
@@ -17,8 +20,7 @@ func (o *Optional[T]) UnmarshalJSON(b []byte) error {
 
 	return o.Nullable.UnmarshalJSON(b)
 }
-func (o Optional[T]) MarshalJSON() ([]byte, error) { return o.Nullable.MarshalJSON() }
-func (o Optional[T]) IsZero() bool                 { return !o.IsSpecified() }
+func (o Optional[T]) IsZero() bool { return !o.IsSpecified() }
 
 type Limits struct {
 	QuotaBytes    int64  `json:"quota_bytes"`

@@ -7,14 +7,13 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"runtime/debug"
 	"strings"
 	"time"
 
 	"github.com/Sn0wo2/caelum"
-	netx "github.com/Sn0wo2/derpctl/internal/common/netx"
 	"github.com/Sn0wo2/derpctl/internal/transport"
-	"github.com/Sn0wo2/derpctl/internal/wire"
 	"github.com/coder/websocket"
 	"github.com/labstack/echo/v5"
 	"tailscale.com/derp"
@@ -75,7 +74,7 @@ func (s *Server) ServeDERP(c *echo.Context) error {
 	if v := r.Header.Get(derp.IdealNodeHeader); v != "" {
 		base = derpserver.IdealNodeContextKey.WithValue(base, v)
 	}
-	go s.Serve(base, nc, brw.Reader, netx.ClientAddr(r), wire.TransportTCP)
+	go s.Serve(base, nc, brw.Reader, clientAddr(r), "tcp")
 
 	return nil
 }
@@ -99,9 +98,9 @@ func (s *Server) ServeWebSocket(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	remote := netx.ClientAddr(r)
+	remote := clientAddr(r)
 	nc := wsconn.NetConn(r.Context(), ws, websocket.MessageBinary, remote)
-	s.Serve(context.WithoutCancel(r.Context()), nc, nil, remote, wire.TransportWebSocket)
+	s.Serve(context.WithoutCancel(r.Context()), nc, nil, remote, "websocket")
 }
 
 func (s *Server) Serve(ctx context.Context, nc net.Conn, hijacked *bufio.Reader, remote, transportName string) {
@@ -109,7 +108,7 @@ func (s *Server) Serve(ctx context.Context, nc net.Conn, hijacked *bufio.Reader,
 	c := &transport.Stream{
 		Conn: nc,
 		Session: &transport.Session{
-			Verified:  s.cfg.VerifyClients || s.cfg.VerifyClientURL != "",
+			Verified:  s.VerifyClients || s.VerifyClientURL != "",
 			ID:        rand.Text(),
 			Remote:    remote,
 			Transport: transportName,
@@ -120,16 +119,16 @@ func (s *Server) Serve(ctx context.Context, nc net.Conn, hijacked *bufio.Reader,
 	}
 
 	c.Stop = func() { _ = c.Close() }
-	ctx = context.WithValue(ctx, transport.ConnKey{}, transport.Admission{URL: s.cfg.VerifyClientURL, Admit: func(node string) bool {
-		return s.dispatch.Admit(c.Session, node)
+	ctx = context.WithValue(ctx, transport.ConnKey{}, transport.Admission{URL: s.VerifyClientURL, Admit: func(node string) bool {
+		return s.Dispatcher.Admit(c.Session, node)
 	}})
 
-	if !s.dispatch.Register(c.Session) {
+	if !s.Dispatcher.Register(c.Session) {
 		_ = c.Close()
 
 		return
 	}
-	defer s.dispatch.Finish(c.Session)
+	defer s.Dispatcher.Finish(c.Session)
 	defer func() { _ = c.Close() }()
 	defer func() {
 		if e := recover(); e != nil {
@@ -147,4 +146,22 @@ func (s *Server) Serve(ctx context.Context, nc net.Conn, hijacked *bufio.Reader,
 	}
 
 	s.derp.Accept(ctx, c, bufio.NewReadWriter(bufio.NewReaderSize(reader, 1<<10), nil), remote)
+}
+
+func clientAddr(r *http.Request) string {
+	var forwarded string
+
+	if v := r.Header.Values("X-Forwarded-For"); len(v) > 0 {
+		last := v[len(v)-1]
+		forwarded = last[strings.LastIndexByte(last, ',')+1:]
+	}
+
+	peer, _, _ := net.SplitHostPort(r.RemoteAddr)
+	for _, s := range []string{forwarded, r.Header.Get("X-Real-IP"), peer} {
+		if ip, err := netip.ParseAddr(strings.TrimSpace(s)); err == nil {
+			return ip.Unmap().String()
+		}
+	}
+
+	return ""
 }

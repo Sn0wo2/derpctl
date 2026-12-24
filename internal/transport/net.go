@@ -15,14 +15,23 @@ import (
 	"tailscale.com/net/netutil"
 )
 
+type RoundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f RoundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
 const wsaeconnrefused = syscall.Errno(10061)
+
+func UnixPath(addr string) string {
+	if path, ok := strings.CutPrefix(addr, "unix:"); ok {
+		return strings.TrimPrefix(path, "//")
+	}
+	return ""
+}
 
 func Listen(app *nodus.Context, addr string) (net.Listener, error) {
 	network := "tcp"
-	path, ok := strings.CutPrefix(addr, "unix:")
-
-	path = strings.TrimPrefix(path, "//")
-	if ok && path != "" {
+	path := UnixPath(addr)
+	if path != "" {
 		if fi, err := os.Lstat(path); err == nil && fi.Mode().Type() == fs.ModeSocket {
 			if conn, err := net.Dial("unix", path); err == nil {
 				_ = conn.Close()
@@ -54,10 +63,8 @@ func Listen(app *nodus.Context, addr string) (net.Listener, error) {
 
 func Transport(server string) (*http.Transport, string) {
 	tr := netutil.NewDefaultTransport()
-	path, ok := strings.CutPrefix(server, "unix:")
-
-	path = strings.TrimPrefix(path, "//")
-	if !ok || path == "" {
+	path := UnixPath(server)
+	if path == "" {
 		return tr, strings.TrimRight(server, "/")
 	}
 

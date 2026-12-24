@@ -2,21 +2,20 @@ package core
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"time"
 
 	"github.com/Sn0wo2/caelum"
-	nodekey "github.com/Sn0wo2/derpctl/internal/common/key"
+	"github.com/Sn0wo2/derpctl/internal/common"
 	"github.com/Sn0wo2/derpctl/internal/storage"
+	"github.com/Sn0wo2/derpctl/internal/transport"
 	"github.com/veynu/nodus"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/clientcredentials"
 	"gorm.io/gorm"
-	"tailscale.com/client/tailscale"
+	"tailscale.com/client/tailscale/v2"
 )
 
 func (m *Manager) SyncTailnets(app *nodus.Context) error {
@@ -45,11 +44,25 @@ func (m *Manager) SyncTailnets(app *nodus.Context) error {
 			cfg := clientcredentials.Config{ClientID: rc.ClientID, ClientSecret: rc.ClientSecret, TokenURL: "https://api.tailscale.com/api/v2/oauth/token"}
 			client := cfg.Client(context.WithValue(ctx, oauth2.HTTPClient, &http.Client{Timeout: 15 * time.Second}))
 			client.Timeout = 30 * time.Second
+			base := client.Transport
+			client.Transport = transport.RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				resp, err := base.RoundTrip(req)
+				if err != nil {
+					return nil, err
+				}
+				if resp.StatusCode != http.StatusOK {
+					resp.Body.Close()
+					return nil, fmt.Errorf("Tailscale devices HTTP %d", resp.StatusCode)
+				}
+				resp.Body = http.MaxBytesReader(nil, resp.Body, (16<<20)-1)
+				return resp, nil
+			})
+			api := &tailscale.Client{HTTP: client}
 			defer client.CloseIdleConnections()
 			tick := time.NewTicker(time.Minute)
 			defer tick.Stop()
 			for {
-				if err := m.SyncDevices(ctx, client, rc.UserID); err != nil && ctx.Err() == nil {
+				if err := m.SyncDevices(ctx, api, rc.UserID); err != nil && ctx.Err() == nil {
 					_ = caelum.Error("tailnet sync", caelum.String("relay", rc.Name), caelum.Err(err))
 				}
 				select {
@@ -65,37 +78,28 @@ func (m *Manager) SyncTailnets(app *nodus.Context) error {
 	return nil
 }
 
-func (m *Manager) SyncDevices(ctx context.Context, client *http.Client, userID uint) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.tailscale.com/api/v2/tailnet/-/devices?fields=all", nil)
-	if err != nil {
-		return err
-	}
-	resp, err := client.Do(req)
+func (m *Manager) SyncDevices(ctx context.Context, client *tailscale.Client, userID uint) error {
+	devices, err := client.Devices().List(ctx, tailscale.WithFields(tailscale.IncludeFieldsAll))
 	if err != nil {
 		return errors.New("Tailscale OAuth or device request failed")
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("Tailscale devices HTTP %d", resp.StatusCode)
-	}
-	var list tailscale.GetDevicesResponse
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-	if err != nil || len(data) >= 16<<20 || json.Unmarshal(data, &list) != nil || list.Devices == nil {
+	if devices == nil {
 		return errors.New("invalid Tailscale device list")
 	}
 	now := time.Now().UTC()
-	next := make(map[string]storage.Device, len(list.Devices))
-	for _, n := range list.Devices {
-		if n == nil {
+	next := make(map[string]storage.Device, len(devices))
+	for i := range devices {
+		n := &devices[i]
+		if n.NodeID == "" && n.ID == "" && n.NodeKey == "" {
 			return errors.New("missing Tailscale device")
 		}
-		if !n.Authorized || n.IsExternal || n.TailnetLockErr != "" {
+		if !n.Authorized || n.IsExternal || n.TailnetLockError != "" {
 			continue
 		}
 		until := now.Add(10 * time.Minute)
 		if !n.KeyExpiryDisabled {
-			expires, err := time.Parse(time.RFC3339, n.Expires)
-			if err != nil {
+			expires := n.Expires.Time
+			if expires.IsZero() {
 				return errors.New("invalid node expiry")
 			}
 			if !expires.After(now) {
@@ -105,7 +109,7 @@ func (m *Manager) SyncDevices(ctx context.Context, client *http.Client, userID u
 				until = expires
 			}
 		}
-		k, err := nodekey.Normalize(n.NodeKey)
+		k, err := common.NormalizeNodeKey(n.NodeKey)
 		if err != nil || n.NodeID == "" || next[n.NodeID].NodeKey != "" {
 			return errors.New("invalid Tailscale node identity")
 		}

@@ -16,24 +16,17 @@ import (
 	"github.com/Sn0wo2/caelum"
 	"github.com/Sn0wo2/derpctl/internal/storage"
 	"github.com/Sn0wo2/derpctl/internal/wire"
+	"github.com/samber/lo"
 	"gorm.io/gorm"
+	"tailscale.com/util/set"
 )
-
-type PolicyConfig struct {
-	PolicyInterval time.Duration
-	PolicyDebounce time.Duration
-}
 
 type PolicyEngine struct {
 	db        *gorm.DB
-	cfg       PolicyConfig
+	cfg       Config
 	dirty     chan struct{}
 	computeMu sync.Mutex
 	pub       atomic.Pointer[Published]
-}
-
-func NewPolicyEngine(db *gorm.DB, cfg PolicyConfig) *PolicyEngine {
-	return &PolicyEngine{db: db, cfg: cfg, dirty: make(chan struct{}, 1)}
 }
 
 func (p *PolicyEngine) Changed() {
@@ -107,10 +100,7 @@ func (p *PolicyEngine) Current(ctx context.Context) (*Published, error) {
 }
 
 func (s *State) Digest() [sha256.Size]byte {
-	workers := make([]uint, len(s.workers))
-	for i := range s.workers {
-		workers[i] = s.workers[i].ID
-	}
+	workers := lo.Map(s.workers, func(w storage.Worker, _ int) uint { return w.ID })
 
 	slices.Sort(workers)
 
@@ -130,13 +120,12 @@ func (s *State) Digest() [sha256.Size]byte {
 }
 
 func (s *State) Build() map[uint][]wire.DevicePolicy {
-	granted := make(map[uint]map[uint]struct{}, len(s.workers))
+	granted := make(map[uint]set.Set[uint], len(s.workers))
 	for _, g := range s.grants {
 		if granted[g.WorkerID] == nil {
-			granted[g.WorkerID] = map[uint]struct{}{}
+			granted[g.WorkerID] = make(set.Set[uint])
 		}
-
-		granted[g.WorkerID][g.GroupID] = struct{}{}
+		granted[g.WorkerID].Add(g.GroupID)
 	}
 
 	devices := make(map[uint][]wire.DevicePolicy, len(s.workers))
@@ -151,24 +140,14 @@ func (s *State) Build() map[uint][]wire.DevicePolicy {
 
 		if len(groups) == 0 {
 			if shared == nil {
-				shared = make([]wire.DevicePolicy, len(s.candidates))
-				for j := range s.candidates {
-					shared[j] = s.candidates[j].DevicePolicy
-				}
+				shared = lo.Map(s.candidates, func(c Candidate, _ int) wire.DevicePolicy { return c.DevicePolicy })
 			}
 
 			allowed = shared
 		} else {
-			allowed = make([]wire.DevicePolicy, 0, len(s.candidates))
-			for _, c := range s.candidates {
-				if !c.InGroup {
-					continue
-				}
-
-				if _, ok := groups[c.GroupID]; ok {
-					allowed = append(allowed, c.DevicePolicy)
-				}
-			}
+			allowed = lo.FilterMap(s.candidates, func(c Candidate, _ int) (wire.DevicePolicy, bool) {
+				return c.DevicePolicy, c.InGroup && groups.Contains(c.GroupID)
+			})
 		}
 
 		devices[w.ID] = allowed
@@ -308,8 +287,7 @@ func (p *PolicyEngine) Load(ctx context.Context) (*State, error) {
 		}
 
 		if until := d.ValidUntil(owner); until != nil {
-			utc := until.UTC()
-			c.ValidUntil = &utc
+			c.ValidUntil = new(until.UTC())
 		}
 
 		candidates = append(candidates, c)

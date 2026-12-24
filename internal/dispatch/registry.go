@@ -16,7 +16,6 @@ import (
 
 type Dispatcher struct {
 	app           *nodus.Context
-	metrics       *stats.WorkerMetrics
 	router        *router.Router
 	ledger        *stats.Ledger
 	flushMu       sync.Mutex
@@ -24,12 +23,10 @@ type Dispatcher struct {
 	ledgerBlocked atomic.Bool
 	mu            sync.Mutex
 	conns         map[string]*transport.Session
-	finishedUp    int64
-	finishedDown  int64
 }
 
-func New(app *nodus.Context, ledger *stats.Ledger, m *stats.WorkerMetrics, r *router.Router) *Dispatcher {
-	return &Dispatcher{app: app, ledger: ledger, metrics: m, router: r, conns: map[string]*transport.Session{}}
+func New(app *nodus.Context, ledger *stats.Ledger, r *router.Router) *Dispatcher {
+	return &Dispatcher{app: app, ledger: ledger, router: r, conns: map[string]*transport.Session{}}
 }
 
 func (d *Dispatcher) Blocked() bool { return d.ledgerBlocked.Load() }
@@ -45,8 +42,6 @@ func (d *Dispatcher) SnapshotConns() map[string]*transport.Session {
 
 func (d *Dispatcher) Kick(c *transport.Session, reason string) {
 	if c.Reason.CompareAndSwap(nil, &reason) {
-		d.metrics.Kicked(reason)
-
 		go c.Stop()
 	}
 }
@@ -55,15 +50,7 @@ func (d *Dispatcher) Admit(c *transport.Session, nodeKey string) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if !d.router.Authorize(c, nodeKey, time.Now()) {
-		d.metrics.Denied()
-
-		return false
-	}
-
-	d.metrics.Admitted()
-
-	return true
+	return d.router.Authorize(c, nodeKey, time.Now())
 }
 
 func (d *Dispatcher) Register(c *transport.Session) bool {
@@ -94,21 +81,6 @@ func (d *Dispatcher) LiveConns() []wire.Conn {
 	}
 
 	return conns
-}
-
-func (d *Dispatcher) Traffic() (up, down int64) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
-	up, down = d.finishedUp, d.finishedDown
-	for _, c := range d.conns {
-		if c.Key != "" && c.Transport != wire.TransportRelay {
-			up += c.Up.Load()
-			down += c.Down.Load()
-		}
-	}
-
-	return up, down
 }
 
 func (d *Dispatcher) Sweep(now time.Time) {
@@ -191,12 +163,6 @@ func (d *Dispatcher) Finish(sessions ...*transport.Session) {
 
 		if rec, dirty := c.Take(at); dirty {
 			d.pending = append(d.pending, rec)
-		}
-
-		if c.Transport != wire.TransportRelay {
-			d.finishedUp += c.FlushedUp
-			d.finishedDown += c.FlushedDown
-			d.metrics.ConnClosed()
 		}
 
 		reason := "closed"

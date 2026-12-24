@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/Sn0wo2/caelum"
-	"github.com/Sn0wo2/derpctl/internal/common/db"
 	"github.com/Sn0wo2/derpctl/internal/control"
 	"github.com/Sn0wo2/derpctl/internal/control/api"
 	"github.com/Sn0wo2/derpctl/internal/control/api/apply"
@@ -20,7 +19,6 @@ import (
 	"github.com/Sn0wo2/derpctl/internal/storage"
 	"github.com/Sn0wo2/derpctl/internal/transport"
 	"github.com/labstack/echo/v5"
-	"github.com/prometheus/client_golang/prometheus"
 	"github.com/veynu/nodus"
 	"gorm.io/gorm"
 )
@@ -42,7 +40,6 @@ type ManagerConfig struct {
 	Listen            string
 	DB                string
 	AdminToken        string
-	MetricsToken      string
 	ReadHeaderTimeout time.Duration
 	ShutdownTimeout   time.Duration
 	control.Config
@@ -51,11 +48,9 @@ type ManagerConfig struct {
 }
 
 type Manager struct {
-	cfg        ManagerConfig
-	db         *gorm.DB
-	engine     *control.Engine
-	listener   net.Listener
-	adminToken string
+	cfg    ManagerConfig
+	db     *gorm.DB
+	engine *control.Engine
 }
 
 func NewManager(cfg ManagerConfig) *Manager {
@@ -71,15 +66,8 @@ func NewManager(cfg ManagerConfig) *Manager {
 	return &Manager{cfg: cfg}
 }
 
-func (m *Manager) Addr() string { return m.listener.Addr().String() }
-
 func (m *Manager) Enable(app *nodus.Context) error {
-	reg, err := app.Require[*prometheus.Registry]()
-	if err != nil {
-		return err
-	}
-
-	database, err := db.Open(app, m.cfg.DB)
+	database, err := storage.Open(app, m.cfg.DB)
 	if err != nil {
 		return err
 	}
@@ -112,9 +100,9 @@ func (m *Manager) Enable(app *nodus.Context) error {
 		return err
 	}
 
-	m.db, m.listener, m.adminToken = database, ln, adminToken
+	m.db = database
 
-	m.engine = control.NewEngine(database, reg, m.cfg.Config)
+	m.engine = control.NewEngine(database, m.cfg.Config)
 	if err := m.engine.Enable(app); err != nil {
 		return err
 	}
@@ -128,12 +116,12 @@ func (m *Manager) Enable(app *nodus.Context) error {
 	}
 
 	e := api.New(api.Config{
-		Source: m.engine, DB: database, Registry: reg, AdminToken: adminToken,
-		MetricsToken: m.cfg.MetricsToken, Version: m.cfg.Version,
+		Source: m.engine, DB: database, AdminToken: adminToken,
+		Version: m.cfg.Version,
 	})
 
 	return app.Go(func(ctx context.Context) error {
-		_ = caelum.Info("manager listening", caelum.String("addr", m.Addr()))
+		_ = caelum.Info("manager listening", caelum.String("addr", ln.Addr().String()))
 
 		return (echo.StartConfig{
 			Listener: ln, HideBanner: true, GracefulTimeout: m.cfg.ShutdownTimeout,

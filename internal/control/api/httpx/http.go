@@ -1,39 +1,25 @@
 package httpx
 
 import (
-	"bytes"
 	"cmp"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Sn0wo2/caelum"
-	"github.com/Sn0wo2/derpctl/internal/common/db"
-	"github.com/go-resty/resty/v2"
+	"github.com/Sn0wo2/derpctl/internal/storage"
 	"github.com/labstack/echo/v5"
 	"gorm.io/gorm"
 )
 
-const (
-	maxBodyBytes = 4 << 20
-	defaultLimit = 1000
-	maxLimit     = 5000
-)
-
-type Error struct {
-	Status  int
-	Message string
-}
-
-func (e *Error) Error() string { return e.Message }
-
 func Bind(c *echo.Context, dst any) error {
-	dec := json.NewDecoder(http.MaxBytesReader(c.Response(), c.Request().Body, maxBodyBytes))
+	dec := json.NewDecoder(http.MaxBytesReader(c.Response(), c.Request().Body, 4<<20))
 	dec.DisallowUnknownFields()
 
 	err := dec.Decode(dst)
@@ -46,48 +32,37 @@ func Bind(c *echo.Context, dst any) error {
 		}
 	}
 
-	var tooBig *http.MaxBytesError
-	switch {
-	case err == nil, errors.Is(err, io.EOF):
+	if err == nil || errors.Is(err, io.EOF) {
 		return nil
-	case errors.As(err, &tooBig):
-		return &Error{http.StatusRequestEntityTooLarge, "request body too large"}
+	}
+	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+		return echo.NewHTTPError(http.StatusRequestEntityTooLarge, "request body too large")
 	}
 
-	return &Error{http.StatusBadRequest, "invalid JSON body: " + err.Error()}
+	return echo.NewHTTPError(http.StatusBadRequest, "invalid JSON body: "+err.Error())
 }
 
 func ErrorHandler(c *echo.Context, err error) {
-	var (
-		apiErr      *Error
-		httpErr     *echo.HTTPError
-		statusCoder echo.HTTPStatusCoder
-		conflict    db.ConflictError
-		invalid     db.InvalidError
-	)
-
+	var statusCoder echo.HTTPStatusCoder
 	status, message := http.StatusInternalServerError, "internal error"
 
-	switch {
-	case errors.As(err, &apiErr):
-		status, message = apiErr.Status, apiErr.Message
-	case errors.As(err, &conflict):
+	if _, ok := errors.AsType[storage.ConflictError](err); ok {
 		status, message = http.StatusConflict, err.Error()
-	case errors.As(err, &invalid):
+	} else if _, ok := errors.AsType[storage.InvalidError](err); ok {
 		status, message = http.StatusUnprocessableEntity, err.Error()
-	case errors.Is(err, gorm.ErrRecordNotFound):
+	} else if errors.Is(err, gorm.ErrRecordNotFound) {
 		status, message = http.StatusNotFound, "not found"
-	case errors.As(err, &httpErr):
+	} else if httpErr, ok := errors.AsType[*echo.HTTPError](err); ok {
 		status, message = httpErr.Code, httpErr.Message
 		if status == http.StatusRequestEntityTooLarge {
 			message = "request body too large"
 		}
-	case errors.As(err, &statusCoder):
+	} else if errors.As(err, &statusCoder) {
 		if code := statusCoder.StatusCode(); code != 0 {
 			status = code
 			message = cmp.Or(http.StatusText(code), "internal error")
 		}
-	default:
+	} else {
 		_ = caelum.Error("api request failed", caelum.Err(err))
 	}
 
@@ -99,16 +74,14 @@ func ErrorHandler(c *echo.Context, err error) {
 }
 
 func Invalid(format string, args ...any) error {
-	return &Error{http.StatusUnprocessableEntity, fmt.Sprintf(format, args...)}
+	return &echo.HTTPError{Code: http.StatusUnprocessableEntity, Message: fmt.Sprintf(format, args...)}
 }
 
-func Conflict(format string, args ...any) error {
-	return &Error{http.StatusConflict, fmt.Sprintf(format, args...)}
-}
-
-func NotFound() error     { return &Error{http.StatusNotFound, "not found"} }
-func Unauthorized() error { return &Error{http.StatusUnauthorized, "unauthorized"} }
-func Internal() error     { return &Error{http.StatusInternalServerError, "internal error"} }
+var (
+	ErrNotFound     = echo.NewHTTPError(http.StatusNotFound, "not found")
+	ErrUnauthorized = echo.NewHTTPError(http.StatusUnauthorized, "unauthorized")
+	ErrInternal     = echo.NewHTTPError(http.StatusInternalServerError, "internal error")
+)
 
 func TimeParam(s, name string, fallback time.Time) (time.Time, error) {
 	if s == "" {
@@ -123,51 +96,10 @@ func TimeParam(s, name string, fallback time.Time) (time.Time, error) {
 	return t.UTC(), nil
 }
 
-func Call(ctx context.Context, client *resty.Client, method, path string, in, out any) error {
-	r := client.R().SetContext(ctx)
-	if in != nil {
-		r.SetBody(in)
-	}
-
-	if out != nil {
-		r.SetResult(out)
-	}
-
-	resp, err := r.Execute(method, path)
-	if err != nil {
-		return err
-	}
-
-	if !resp.IsSuccess() {
-		return fmt.Errorf("%s %s: %s: %s", method, path, resp.Status(), bytes.TrimSpace(resp.Body()))
-	}
-
-	return nil
-}
-
-func Page(c *echo.Context) (limit, offset int, err error) {
-	limit = defaultLimit
-	if s := c.QueryParam("limit"); s != "" {
-		if limit, err = strconv.Atoi(s); err != nil || limit < 1 {
-			return 0, 0, Invalid("limit must be a positive integer")
-		}
-
-		limit = min(limit, maxLimit)
-	}
-
-	if s := c.QueryParam("offset"); s != "" {
-		if offset, err = strconv.Atoi(s); err != nil || offset < 0 {
-			return 0, 0, Invalid("offset must be a non-negative integer")
-		}
-	}
-
-	return limit, offset, nil
-}
-
 func ID(c *echo.Context) (uint, error) {
 	id, err := strconv.ParseUint(c.Param("id"), 10, 32)
 	if err != nil || id == 0 {
-		return 0, NotFound()
+		return 0, ErrNotFound
 	}
 
 	return uint(id), nil
@@ -184,22 +116,50 @@ func QueryID(c *echo.Context, name string) (*uint, error) {
 		return nil, Invalid("%s must be a non-negative integer", name)
 	}
 
-	id := uint(v)
-
-	return &id, nil
+	return new(uint(v)), nil
 }
+
+var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 
 type CRUD struct{ Changed func() }
 
 func (cr CRUD) List[T, V any](c *echo.Context, database *gorm.DB, view func([]T) ([]V, error), order string, scope func(*gorm.DB) *gorm.DB, search ...string) error {
-	limit, offset, err := Page(c)
-	if err != nil {
+	limit, err := echo.QueryParamOr(c, "limit", 1000)
+	if err != nil || limit < 1 {
+		return Invalid("limit must be a positive integer")
+	}
+	offset, err := echo.QueryParamOr(c, "offset", 0)
+	if err != nil || offset < 0 {
+		return Invalid("offset must be a non-negative integer")
+	}
+
+	q := database.Model(new(T))
+	if scope != nil {
+		q = scope(q)
+	}
+
+	if s := strings.TrimSpace(c.QueryParam("q")); s != "" && len(search) > 0 {
+		conds := make([]string, len(search))
+		for i, column := range search {
+			conds[i] = column + ` LIKE ? ESCAPE '\'`
+		}
+
+		q = q.Where("("+strings.Join(conds, " OR ")+")", slices.Repeat([]any{"%" + likeEscaper.Replace(s) + "%"}, len(search))...)
+	}
+
+	q = q.Session(&gorm.Session{})
+
+	var total int64
+	if err := q.Count(&total).Error; err != nil {
 		return err
 	}
 
-	views, total, err := db.List(database, db.Page{
-		Limit: limit, Offset: offset, Search: c.QueryParam("q"), SearchColumns: search, Order: order, Scope: scope,
-	}, view)
+	var rows []T
+	if err := q.Order(order).Limit(min(limit, 5000)).Offset(offset).Find(&rows).Error; err != nil {
+		return err
+	}
+
+	views, err := view(rows)
 	if err != nil {
 		return err
 	}
@@ -305,7 +265,7 @@ func (cr CRUD) Delete[T any](c *echo.Context, database *gorm.DB, cleanup func(*g
 		case res.Error != nil:
 			return res.Error
 		case res.RowsAffected == 0:
-			return NotFound()
+			return ErrNotFound
 		case cleanup != nil:
 			return cleanup(tx, id)
 		}

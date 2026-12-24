@@ -1,4 +1,4 @@
-package api
+package stats
 
 import (
 	"cmp"
@@ -8,13 +8,11 @@ import (
 	"strconv"
 	"time"
 
-	httpx "github.com/Sn0wo2/derpctl/internal/common/http"
-
+	"github.com/Sn0wo2/derpctl/internal/control/api/httpx"
 	"github.com/Sn0wo2/derpctl/internal/control/api/view"
 	"github.com/Sn0wo2/derpctl/internal/storage"
 	"github.com/Sn0wo2/derpctl/internal/wire"
 	"github.com/labstack/echo/v5"
-	"gorm.io/gorm"
 )
 
 const (
@@ -30,25 +28,16 @@ type BucketRow struct {
 	Up     int64
 	Down   int64
 }
-type Handler struct {
-	DB      *gorm.DB
-	Source  view.Source
-	Version string
-}
 
-func New(db *gorm.DB, h view.Source, version string) *Handler {
-	return &Handler{DB: db, Source: h, Version: version}
-}
-
-func (h *Handler) Register(g *echo.Group) {
+func Register(g *echo.Group, views view.View, version string) {
 	g.GET("/overview", func(c *echo.Context) error {
 		var workers []storage.Worker
-		if err := h.DB.Select("id", "last_seen_at", "total_up", "total_down").Find(&workers).Error; err != nil {
+		if err := views.DB.Select("id", "last_seen_at", "total_up", "total_down").Find(&workers).Error; err != nil {
 			return err
 		}
 
 		now := time.Now().UTC()
-		view := wire.OverviewView{Connections: len(h.Source.Live()), Version: h.Version}
+		view := wire.OverviewView{Connections: len(views.Source.Live()), Version: version}
 
 		view.Workers.Total = len(workers)
 		for _, worker := range workers {
@@ -60,11 +49,11 @@ func (h *Handler) Register(g *echo.Group) {
 			view.Traffic.Down += worker.TotalDown
 		}
 
-		if err := h.DB.Model(&storage.User{}).Count(&view.Users).Error; err != nil {
+		if err := views.DB.Model(&storage.User{}).Count(&view.Users).Error; err != nil {
 			return err
 		}
 
-		if err := h.DB.Model(&storage.Device{}).Count(&view.Devices).Error; err != nil {
+		if err := views.DB.Model(&storage.Device{}).Count(&view.Devices).Error; err != nil {
 			return err
 		}
 
@@ -72,7 +61,7 @@ func (h *Handler) Register(g *echo.Group) {
 
 		var today struct{ Up, Down int64 }
 
-		err := h.DB.Model(&storage.TrafficDaily{}).Select("COALESCE(SUM(up), 0) AS up, COALESCE(SUM(down), 0) AS down").
+		err := views.DB.Model(&storage.TrafficDaily{}).Select("COALESCE(SUM(up), 0) AS up, COALESCE(SUM(down), 0) AS down").
 			Where("bucket >= ? AND bucket < ?", midnight, midnight.Add(24*time.Hour)).Scan(&today).Error
 		if err != nil {
 			return err
@@ -98,12 +87,12 @@ func (h *Handler) Register(g *echo.Group) {
 			return err
 		}
 
-		conns := h.Source.Live()
+		conns := views.Source.Live()
 		if workerID != nil {
 			conns = slices.DeleteFunc(slices.Clone(conns), func(c wire.LiveConn) bool { return c.WorkerID != *workerID })
 		}
 
-		views, err := view.View{DB: h.DB, Source: h.Source}.Connections(conns)
+		views, err := views.Connections(conns)
 		if err != nil {
 			return err
 		}
@@ -116,7 +105,7 @@ func (h *Handler) Register(g *echo.Group) {
 		return c.JSON(http.StatusOK, views)
 	})
 	g.GET("/sessions", func(c *echo.Context) error {
-		tx := h.DB
+		tx := views.DB
 
 		for _, filter := range []string{"worker_id", "user_id", "device_id"} {
 			id, err := httpx.QueryID(c, filter)
@@ -129,7 +118,7 @@ func (h *Handler) Register(g *echo.Group) {
 			}
 		}
 
-		return httpx.CRUD{}.List(c, tx, view.View{DB: h.DB, Source: h.Source}.Sessions, "ended_at DESC, id DESC", nil)
+		return httpx.CRUD{}.List(c, tx, views.Sessions, "ended_at DESC, id DESC", nil)
 	})
 	g.GET("/stats/traffic", func(c *echo.Context) error {
 		groupBy := cmp.Or(c.QueryParam("group_by"), groupTotal)
@@ -182,7 +171,7 @@ func (h *Handler) Register(g *echo.Group) {
 			to = end.Add(step)
 		}
 
-		tx := h.DB.Model(model).Where("bucket >= ? AND bucket < ?", from, to)
+		tx := views.DB.Model(model).Where("bucket >= ? AND bucket < ?", from, to)
 
 		idExpr, group := "0", "bucket"
 		if column != "" {
@@ -216,7 +205,7 @@ func (h *Handler) Register(g *echo.Group) {
 			return httpx.Invalid("more than %d data points; narrow the time range or filter by id", maxPoints)
 		}
 
-		view, err := h.BuildStats(groupBy, rows)
+		view, err := BuildStats(views, groupBy, rows)
 		if err != nil {
 			return err
 		}
@@ -227,7 +216,7 @@ func (h *Handler) Register(g *echo.Group) {
 	})
 }
 
-func (h *Handler) BuildStats(groupBy string, rows []BucketRow) (wire.StatsView, error) {
+func BuildStats(views view.View, groupBy string, rows []BucketRow) (wire.StatsView, error) {
 	series := map[uint]*wire.StatsSeries{}
 	for _, row := range rows {
 		s, ok := series[row.ID]
@@ -251,12 +240,12 @@ func (h *Handler) BuildStats(groupBy string, rows []BucketRow) (wire.StatsView, 
 	case groupTotal:
 	case "user", "worker":
 		var err error
-		if names, err = (view.View{DB: h.DB}).Names(groupBy+"s", ids); err != nil {
+		if names, err = views.Names(groupBy+"s", ids); err != nil {
 			return wire.StatsView{}, err
 		}
 	default:
 		var devices []storage.Device
-		if err := h.DB.Select("id", "name", "node_key").Where("id IN ?", ids).Find(&devices).Error; err != nil {
+		if err := views.DB.Select("id", "name", "node_key").Where("id IN ?", ids).Find(&devices).Error; err != nil {
 			return wire.StatsView{}, err
 		}
 
