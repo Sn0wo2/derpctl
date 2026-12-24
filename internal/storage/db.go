@@ -67,6 +67,7 @@ func FindIn[T any, K cmp.Ordered](database *gorm.DB, column string, keys []K, co
 
 	keys = slices.Clone(keys)
 	slices.Sort(keys)
+
 	for chunk := range slices.Chunk(slices.Compact(keys), 500) {
 		query := q
 		if len(columns) > 0 {
@@ -115,6 +116,7 @@ func Counts(database *gorm.DB, column string, ids []uint) (map[uint]int64, error
 		ID uint
 		N  int64
 	}
+
 	var rows []count
 	if err := database.Where(column+" IN ?", ids).Group(column).Select(column + " AS id, COUNT(*) AS n").Scan(&rows).Error; err != nil {
 		return nil, err

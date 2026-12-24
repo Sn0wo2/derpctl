@@ -39,12 +39,14 @@ var InstallAdmitTransport = sync.OnceValue(func() error {
 
 		if admit.URL != "" {
 			var decision tailcfg.DERPAdmitClientResponse
+
 			res, err := client.R().SetContext(req.Context()).SetBody(in).
 				ForceContentType("application/json").SetResult(&decision).Post(admit.URL)
 			if err != nil || res.StatusCode() != http.StatusOK || !decision.Allow {
 				return nil, errors.New("admission controller denied access")
 			}
 		}
+
 		body, err := json.Marshal(tailcfg.DERPAdmitClientResponse{Allow: admit.Admit(in.NodePublic.String())}, wire.JSONOptions)
 		if err != nil {
 			return nil, err

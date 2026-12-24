@@ -54,19 +54,24 @@ func LoadRelays(configPath, dataDir string) ([]RelayConfig, error) {
 
 	users := set.Set[uint]{}
 	clients := set.Set[string]{}
+
 	for i := range relays {
 		rc := &relays[i]
 		if rc.ClientSecret != "" || rc.ClientID != "" {
 			if rc.UserID == 0 || rc.ClientID == "" || !strings.HasPrefix(rc.ClientSecret, "tskey-client-") || strings.ContainsAny(rc.ClientSecret, "?&#") || rc.AuthKey != "" || rc.ControlURL != "" || users.Contains(rc.UserID) || clients.Contains(rc.ClientID) {
 				return nil, fmt.Errorf("invalid or duplicate OAuth binding for relay %q", rc.Name)
 			}
+
 			users.Add(rc.UserID)
 			clients.Add(rc.ClientID)
+
 			if len(rc.Tags) == 0 {
 				rc.Tags = []string{"tag:relay"}
 			}
+
 			rc.AuthKey = rc.ClientSecret + "?ephemeral=false&preauthorized=true"
 		}
+
 		if rc.Name == "" || rc.Name == "." || rc.Name == ".." || strings.ContainsAny(rc.Name, `/\`) {
 			return nil, fmt.Errorf("relay name %q must be a single path segment", rc.Name)
 		}
@@ -110,24 +115,29 @@ func StartRelays(app *nodus.Context, dataDir string, configs []RelayConfig, gate
 		if err := app.Go(func(ctx context.Context) error {
 			dir := filepath.Join(dataDir, "relay", rc.Name)
 			delay := backoff.ExponentialBackOff{InitialInterval: time.Second, Multiplier: 2, MaxInterval: 5 * time.Minute}
+
 			_, err := backoff.Retry(ctx, func() (struct{}, error) {
 				start := time.Now()
 				err := rc.Serve(ctx, dir, gate(rc.UserID))
+
 				if time.Since(start) > time.Minute {
 					delay.Reset()
 				}
+
 				return struct{}{}, err
 			}, backoff.WithBackOff(&delay), backoff.WithMaxElapsedTime(0), backoff.WithNotify(func(err error, _ time.Duration) {
 				_ = caelum.Error("relay failed", caelum.String("relay", rc.Name), caelum.Err(err))
 			}))
 			if ctx.Err() != nil {
-				return nil
+				return nil //nolint:nilerr
 			}
+
 			return err
 		}); err != nil {
 			return err
 		}
 	}
+
 	return nil
 }
 

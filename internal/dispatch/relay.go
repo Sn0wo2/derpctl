@@ -85,6 +85,7 @@ func (p *RelayPair) Forward(sender, n int) bool {
 
 	a.Up.Add(int64(n))
 	b.Down.Add(int64(n))
+
 	return true
 }
 

@@ -232,9 +232,11 @@ func (d *Device) ValidUntil(u *User) *time.Time {
 	if u != nil && u.ExpiresAt != nil && (until == nil || u.ExpiresAt.Before(*until)) {
 		until = u.ExpiresAt
 	}
+
 	if d.OAuthUntil != nil && (until == nil || d.OAuthUntil.Before(*until)) {
 		until = d.OAuthUntil
 	}
+
 	return until
 }
 

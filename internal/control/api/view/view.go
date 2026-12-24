@@ -26,6 +26,7 @@ func (v View) Names(table string, ids []uint) (map[uint]string, error) {
 		ID   uint
 		Name string
 	}
+
 	rows, err := storage.FindIn[nameRow](v.DB.Table(table), "id", ids, "id", "name")
 	if err != nil {
 		return nil, err
@@ -82,6 +83,7 @@ func (v View) Users(rows []storage.User) ([]wire.UserView, error) {
 			Usage: wire.Usage(u.Usage), KickSeq: u.KickSeq, CreatedAt: u.CreatedAt,
 			UpdatedAt: u.UpdatedAt,
 		}
+
 		out[i].Devices, out[i].Connections, out[i].QuotaExceeded = devices[u.ID], conns[u.ID], u.Exceeded(u.Usage)
 		if u.GroupID != nil {
 			out[i].GroupName = groups[*u.GroupID]
@@ -120,6 +122,7 @@ func (v View) Devices(rows []storage.Device) ([]wire.DeviceView, error) {
 			KickSeq: d.KickSeq, LastSeenAt: d.LastSeenAt, CreatedAt: d.CreatedAt,
 			UpdatedAt: d.UpdatedAt,
 		}
+
 		var user *storage.User
 		if d.UserID != nil {
 			user = users[*d.UserID]
@@ -143,6 +146,7 @@ func (v View) Workers(rows []storage.Worker) ([]wire.WorkerView, error) {
 	conns := lo.CountValuesBy(v.Source.Live(), func(c wire.LiveConn) uint { return c.WorkerID })
 
 	now := time.Now()
+
 	for i, w := range rows {
 		out[i] = wire.WorkerView{
 			ID: w.ID, Name: w.Name, Enabled: w.Enabled,
@@ -186,6 +190,7 @@ func (v View) Groups(rows []storage.Group) ([]wire.GroupView, error) {
 			ID: g.ID, Name: g.Name, Note: g.Note,
 			CreatedAt: g.CreatedAt, UpdatedAt: g.UpdatedAt,
 		}
+
 		workerIDs := workers[g.ID]
 		if workerIDs == nil {
 			workerIDs = []uint{}

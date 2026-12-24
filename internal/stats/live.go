@@ -27,18 +27,22 @@ func (r *LiveRegistry) Record(workerID uint, conns []wire.Conn) {
 	if r.live == nil {
 		r.live = make(map[uint]LiveSet)
 	}
+
 	r.live[workerID] = LiveSet{at: time.Now(), conns: conns}
 }
 
 func (r *LiveRegistry) Live() []wire.LiveConn {
 	now := time.Now()
 	live := []wire.LiveConn{}
+
 	r.mu.Lock()
 	for id, set := range r.live {
 		if now.Sub(set.at) >= storage.WorkerOnlineWindow {
 			delete(r.live, id)
+
 			continue
 		}
+
 		for _, c := range set.conns {
 			live = append(live, wire.LiveConn{WorkerID: id, Conn: c})
 		}

@@ -61,6 +61,7 @@ func (w *Worker) RegisterAPI(e *echo.Echo, app *nodus.Context) {
 
 		info := w.info
 		info.AppliedRevision = w.router.Revision()
+
 		return c.JSON(http.StatusOK, wire.RecordsResponse{
 			StreamID: w.ledger.StreamID,
 			Info:     info,

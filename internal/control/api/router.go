@@ -31,6 +31,7 @@ func New(cfg Config) *echo.Echo {
 			if !common.MatchToken(common.Bearer(c.Request()), cfg.AdminToken) {
 				return httpx.ErrUnauthorized
 			}
+
 			return next(c)
 		}
 	})

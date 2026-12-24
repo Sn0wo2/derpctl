@@ -72,6 +72,7 @@ func (r *Router) Restore(conns map[string]*transport.Session, kick Kicker) {
 	defer r.policyMu.Unlock()
 
 	r.apply(p, conns, kick)
+
 	if r.RequirePolicy && p.Verification == nil {
 		r.revision = 0
 	}
@@ -128,11 +129,13 @@ func (r *Router) Authorize(c *transport.Session, nodeKey string, now time.Time) 
 		if !c.Verified || r.verification == nil {
 			return false
 		}
+
 		sum := sha256.Sum256([]byte(nodeKey))
 		if r.verification.Denied[hex.EncodeToString(sum[:])] {
 			return false
 		}
 	}
+
 	c.Key = nodeKey
 	c.Limits.Store(d.limits)
 	c.Expiry.Store(d.ValidUntil)
@@ -185,6 +188,7 @@ func (r *Router) apply(p wire.Policy, conns map[string]*transport.Session, kick 
 				continue
 			}
 		}
+
 		switch {
 		case !ok || (c.RelayUserID != 0 && c.RelayUserID != d.UserID):
 			kick(c, "policy")
@@ -197,5 +201,4 @@ func (r *Router) apply(p wire.Policy, conns map[string]*transport.Session, kick 
 			c.Expiry.Store(d.ValidUntil)
 		}
 	}
-
 }

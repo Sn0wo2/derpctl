@@ -75,10 +75,12 @@ func Register(g *echo.Group, views view.View) {
 			if len(ids) == 0 {
 				return nil
 			}
+
 			grants := make([]storage.GroupWorker, len(ids))
 			for i, workerID := range ids {
 				grants[i] = storage.GroupWorker{GroupID: id, WorkerID: workerID}
 			}
+
 			return tx.CreateInBatches(grants, 400).Error
 		})
 		if err != nil {

@@ -129,6 +129,7 @@ func (c *Control) Supervise(ctx context.Context, id uint, t Target) {
 			if !resp.IsSuccess() {
 				return fmt.Errorf("%s %s: %s: %s", resp.Request.Method, resp.Request.URL, resp.Status(), bytes.TrimSpace(resp.Body()))
 			}
+
 			return nil
 		})
 	b := backoff.ExponentialBackOff{InitialInterval: time.Second, Multiplier: 2, MaxInterval: 30 * time.Second}
@@ -172,9 +173,12 @@ func (c *Control) Sync(ctx context.Context, id uint, addr string, client *resty.
 	)
 
 	_, fetchErr := client.R().SetContext(ctx).SetQueryParam("limit", strconv.Itoa(wire.MaxRecords)).SetResult(&rep).Get(wire.PathWorkerRecords)
+
 	var ingestErr error
+
 	if fetchErr == nil {
 		var acked int64
+
 		acked, ingestErr = c.engine.Ingest(ctx, id, addr, &rep)
 		if ingestErr == nil {
 			more = len(rep.Records) == wire.MaxRecords
@@ -188,6 +192,7 @@ func (c *Control) Sync(ctx context.Context, id uint, addr string, client *resty.
 	if !rep.Info.VerifyClients {
 		p.Verification = nil
 	}
+
 	if fetchErr == nil && err == nil && rep.Info.AppliedRevision < p.Revision {
 		_, err = client.R().SetContext(ctx).SetBody(p).Put(wire.PathWorkerPolicy)
 	}

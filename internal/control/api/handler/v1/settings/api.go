@@ -76,9 +76,11 @@ func Register(g *echo.Group, e *echo.Echo, db *gorm.DB, adminToken string) {
 		if err != nil {
 			return err
 		}
+
 		if s.DERPMapToken != "" && !common.MatchToken(c.QueryParam("token"), s.DERPMapToken) && !common.MatchToken(common.Bearer(c.Request()), s.DERPMapToken, adminToken) {
 			return httpx.ErrUnauthorized
 		}
+
 		if format := c.QueryParam("format"); format != "" && format != "tailscale" {
 			return httpx.Invalid("unsupported DERP map format")
 		}
@@ -87,10 +89,12 @@ func Register(g *echo.Group, e *echo.Echo, db *gorm.DB, adminToken string) {
 		if err := db.Where("enabled = ?", true).Order("region_id").Find(&workers).Error; err != nil {
 			return err
 		}
+
 		body, err := derpmap.TailscalePolicy(workers, s.OmitDefaultRegions)
 		if err != nil {
 			return err
 		}
+
 		return c.Blob(http.StatusOK, "application/json", body)
 	}
 	g.GET("/derpmap", serveMap)

@@ -134,6 +134,7 @@ func Device(in *wire.DeviceInput, tx *gorm.DB, d *storage.Device) error {
 		if d.OAuthNode != "" {
 			return httpx.Invalid("OAuth device owner is managed by relay configuration")
 		}
+
 		var id *uint
 
 		if !in.UserID.IsNull() {
@@ -226,6 +227,7 @@ func PrepareWorker(tx *gorm.DB, w *storage.Worker) error {
 
 	_, ipErr := netip.ParseAddr(w.HostName)
 	apiURL, urlErr := url.Parse(w.APIURL)
+
 	validHTTP := urlErr == nil && apiURL.Host != "" && (apiURL.Scheme == "http" || apiURL.Scheme == "https")
 	switch {
 	case w.Name == "":

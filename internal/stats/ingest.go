@@ -236,12 +236,16 @@ func (a *Accounting) Apply(tx *gorm.DB, workerID uint, addr string, rep *wire.Re
 	res.crossed = res.crossed || reset > 0
 
 	hourly := lo.MapToSlice(agg.hourly, func(key RollupKey, d *Rollup) storage.TrafficHourly {
-		return storage.TrafficHourly{Bucket: time.Unix(key.bucket, 0).UTC(), WorkerID: workerID, DeviceID: key.device, UserID: key.user,
-			Up: d.up, Down: d.down, RelayUp: d.relay.up, RelayDown: d.relay.down}
+		return storage.TrafficHourly{
+			Bucket: time.Unix(key.bucket, 0).UTC(), WorkerID: workerID, DeviceID: key.device, UserID: key.user,
+			Up: d.up, Down: d.down, RelayUp: d.relay.up, RelayDown: d.relay.down,
+		}
 	})
 	daily := lo.MapToSlice(agg.daily, func(key RollupKey, d *Rollup) storage.TrafficDaily {
-		return storage.TrafficDaily{Bucket: time.Unix(key.bucket, 0).UTC(), WorkerID: workerID, DeviceID: key.device, UserID: key.user,
-			Up: d.up, Down: d.down, RelayUp: d.relay.up, RelayDown: d.relay.down}
+		return storage.TrafficDaily{
+			Bucket: time.Unix(key.bucket, 0).UTC(), WorkerID: workerID, DeviceID: key.device, UserID: key.user,
+			Up: d.up, Down: d.down, RelayUp: d.relay.up, RelayDown: d.relay.down,
+		}
 	})
 
 	for _, rows := range []any{hourly, daily} {

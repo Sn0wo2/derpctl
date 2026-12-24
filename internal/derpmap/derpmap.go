@@ -47,10 +47,13 @@ func TailscalePolicy(workers []storage.Worker, omitDefaultRegions bool) ([]byte,
 			}},
 		}
 	}
+
 	var buf bytes.Buffer
+
 	enc := jsontext.NewEncoder(&buf, wire.JSONOptions, jsontext.EscapeForHTML(false), jsontext.WithIndent("  "))
 	err := json.MarshalEncode(enc, struct {
 		DERPMap Document `json:"derpMap"`
 	}{doc})
+
 	return buf.Bytes(), err
 }

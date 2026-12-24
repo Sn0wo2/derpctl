@@ -83,15 +83,21 @@ func (w *Worker) Enable(app *nodus.Context) error {
 	}
 
 	path := filepath.Join(w.cfg.DataDir, "derp.key")
-	var identity struct{ PrivateKey key.NodePrivate }
+
+	var identity struct {
+		PrivateKey key.NodePrivate `json:"private_key"`
+	}
+
 	data, err := os.ReadFile(path) //nolint:gosec
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		identity.PrivateKey = key.NewNode()
+
 		data, err = json.Marshal(identity)
 		if err != nil {
 			return err
 		}
+
 		if err := atomicfile.WriteFile(path, data, 0o600); err != nil {
 			return err
 		}
@@ -101,10 +107,12 @@ func (w *Worker) Enable(app *nodus.Context) error {
 		if err := json.Unmarshal(data, &identity); err != nil {
 			return fmt.Errorf("read %s: %w", path, err)
 		}
+
 		if identity.PrivateKey.IsZero() {
 			return fmt.Errorf("read %s: missing private key", path)
 		}
 	}
+
 	w.info.PublicKey = identity.PrivateKey.Public().String()
 
 	if w.ledger, err = stats.OpenLedger(app, filepath.Join(w.cfg.DataDir, "ledger.db")); err != nil {
@@ -122,5 +130,5 @@ func (w *Worker) Enable(app *nodus.Context) error {
 		return err
 	}
 
-	return w.Server.Start(app, identity.PrivateKey, w.RegisterAPI)
+	return w.Start(app, identity.PrivateKey, w.RegisterAPI)
 }

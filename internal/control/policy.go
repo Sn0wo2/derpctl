@@ -125,6 +125,7 @@ func (s *State) Build() map[uint][]wire.DevicePolicy {
 		if granted[g.WorkerID] == nil {
 			granted[g.WorkerID] = make(set.Set[uint])
 		}
+
 		granted[g.WorkerID].Add(g.GroupID)
 	}
 
@@ -192,17 +193,21 @@ func (p *PolicyEngine) Recompute(ctx context.Context) error {
 	}
 
 	devices := st.Build()
+
 	v := &wire.Verification{Denied: make(map[string]bool, len(st.denied))}
 	for _, k := range st.denied {
 		v.Denied[k] = true
 	}
+
 	verification := make(map[uint]*wire.Verification, len(devices))
 	for id := range devices {
 		verification[id] = v
 	}
+
 	for _, grant := range st.grants {
 		delete(verification, grant.WorkerID)
 	}
+
 	p.pub.Store(&Published{verification: verification, revision: rev, devices: devices, hash: st.hash, changed: make(chan struct{})})
 
 	if prev != nil {
@@ -244,6 +249,7 @@ func (p *PolicyEngine) Load(ctx context.Context) (*State, error) {
 	now := time.Now()
 
 	var denied []string
+
 	candidates := make([]Candidate, 0, len(devices))
 	for i := range devices {
 		d := &devices[i]
@@ -256,6 +262,7 @@ func (p *PolicyEngine) Load(ctx context.Context) (*State, error) {
 		if !d.Allowed(owner, now) {
 			sum := sha256.Sum256([]byte(d.NodeKey))
 			denied = append(denied, hex.EncodeToString(sum[:]))
+
 			continue
 		}
 
@@ -296,6 +303,7 @@ func (p *PolicyEngine) Load(ctx context.Context) (*State, error) {
 	slices.SortFunc(candidates, func(a, b Candidate) int { return cmp.Compare(a.NodeKey, b.NodeKey) })
 
 	slices.Sort(denied)
+
 	return &State{denied: denied, workers: workers, candidates: candidates, grants: grants}, nil
 }
 

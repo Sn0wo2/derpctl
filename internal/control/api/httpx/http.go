@@ -35,6 +35,7 @@ func Bind(c *echo.Context, dst any) error {
 	if err == nil || errors.Is(err, io.EOF) {
 		return nil
 	}
+
 	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 		return echo.NewHTTPError(http.StatusRequestEntityTooLarge, "request body too large")
 	}
@@ -44,6 +45,7 @@ func Bind(c *echo.Context, dst any) error {
 
 func ErrorHandler(c *echo.Context, err error) {
 	var statusCoder echo.HTTPStatusCoder
+
 	status, message := http.StatusInternalServerError, "internal error"
 
 	if _, ok := errors.AsType[storage.ConflictError](err); ok {
@@ -128,6 +130,7 @@ func (cr CRUD) List[T, V any](c *echo.Context, database *gorm.DB, view func([]T)
 	if err != nil || limit < 1 {
 		return Invalid("limit must be a positive integer")
 	}
+
 	offset, err := echo.QueryParamOr(c, "offset", 0)
 	if err != nil || offset < 0 {
 		return Invalid("offset must be a non-negative integer")

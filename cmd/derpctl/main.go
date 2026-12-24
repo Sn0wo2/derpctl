@@ -60,6 +60,7 @@ func main() {
 			if cmd.Name() == cobra.ShellCompRequestCmd {
 				return fmt.Errorf("unknown command %q", cmd.CalledAs())
 			}
+
 			if err := applyEnv(cmd.Root().PersistentFlags(), "DERPCTL_"); err != nil {
 				return err
 			}
@@ -95,8 +96,10 @@ func main() {
 		return nil
 	}
 
-	var mcfg core.ManagerConfig
-	var relayPath string
+	var (
+		mcfg      core.ManagerConfig
+		relayPath string
+	)
 
 	managerCmd := &cobra.Command{
 		Use:   "manager",
@@ -111,6 +114,7 @@ func main() {
 			if err != nil {
 				return err
 			}
+
 			mcfg.Relays = relays
 			mcfg.Version = version
 
