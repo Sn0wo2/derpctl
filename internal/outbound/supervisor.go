@@ -23,13 +23,16 @@ import (
 const maxRelayBackoff = 5 * time.Minute
 
 type RelayConfig struct {
-	Name        string   `json:"name"`
-	AuthKey     string   `json:"auth_key"`
-	ControlURL  string   `json:"control_url"`
-	Hostname    string   `json:"hostname"`
-	Port        uint16   `json:"port"`
-	Tags        []string `json:"tags"`
-	StaticAddrs []string `json:"static_endpoints"`
+	UserID       uint     `json:"user_id"`
+	ClientID     string   `json:"client_id"`
+	ClientSecret string   `json:"client_secret"`
+	Name         string   `json:"name"`
+	AuthKey      string   `json:"auth_key"`
+	ControlURL   string   `json:"control_url"`
+	Hostname     string   `json:"hostname"`
+	Port         uint16   `json:"port"`
+	Tags         []string `json:"tags"`
+	StaticAddrs  []string `json:"static_endpoints"`
 }
 
 type Relay struct {
@@ -55,9 +58,21 @@ func LoadRelays(configPath, dataDir string) ([]RelayConfig, error) {
 	}
 
 	seen := make(map[string]struct{}, len(relays))
-	ports := make(map[uint16]struct{}, len(relays))
 
-	for _, rc := range relays {
+	users := map[uint]bool{}
+	clients := map[string]bool{}
+	for i := range relays {
+		rc := &relays[i]
+		if rc.ClientSecret != "" || rc.ClientID != "" {
+			if rc.UserID == 0 || rc.ClientID == "" || !strings.HasPrefix(rc.ClientSecret, "tskey-client-") || strings.ContainsAny(rc.ClientSecret, "?&#") || rc.AuthKey != "" || rc.ControlURL != "" || users[rc.UserID] || clients[rc.ClientID] {
+				return nil, fmt.Errorf("invalid or duplicate OAuth binding for relay %q", rc.Name)
+			}
+			users[rc.UserID], clients[rc.ClientID] = true, true
+			if len(rc.Tags) == 0 {
+				rc.Tags = []string{"tag:relay"}
+			}
+			rc.AuthKey = rc.ClientSecret + "?ephemeral=false&preauthorized=true"
+		}
 		if err := rc.validate(dataDir); err != nil {
 			return nil, err
 		}
@@ -68,18 +83,9 @@ func LoadRelays(configPath, dataDir string) ([]RelayConfig, error) {
 
 		seen[rc.Name] = struct{}{}
 
-		if rc.Port == 0 {
-			continue
-		}
-
-		if _, ok := ports[rc.Port]; ok {
-			return nil, fmt.Errorf("relay UDP port %d is duplicated", rc.Port)
-		}
-
-		ports[rc.Port] = struct{}{}
 	}
 
-	if len(relays) > 0 {
+	if len(relays) > 0 && dataDir != "" {
 		envknob.SetNoLogsNoSupport()
 	}
 
@@ -98,7 +104,7 @@ func (c RelayConfig) validate(dataDir string) error {
 		}
 	}
 
-	if c.AuthKey == "" {
+	if c.AuthKey == "" && dataDir != "" {
 		state := filepath.Join(dataDir, "relay", c.Name, "tailscaled.state")
 		if _, err := os.Stat(state); err != nil {
 			return fmt.Errorf("relay %q: auth_key is required on first start (no %s)", c.Name, state)
@@ -115,10 +121,10 @@ func (c RelayConfig) validate(dataDir string) error {
 type Supervisor struct {
 	dataDir string
 	configs []RelayConfig
-	gate    udprelay.Gate
+	gate    func(uint) udprelay.Gate
 }
 
-func NewSupervisor(dataDir string, configs []RelayConfig, gate udprelay.Gate) *Supervisor {
+func NewSupervisor(dataDir string, configs []RelayConfig, gate func(uint) udprelay.Gate) *Supervisor {
 	return &Supervisor{dataDir: dataDir, configs: configs, gate: gate}
 }
 
@@ -145,7 +151,7 @@ func (s *Supervisor) serveRelay(ctx context.Context, rc RelayConfig) {
 
 		r, err := newRelay(dir, rc)
 		if err == nil {
-			err = r.Serve(ctx, s.gate)
+			err = r.Serve(ctx, s.gate(rc.UserID))
 		}
 
 		if ctx.Err() != nil {

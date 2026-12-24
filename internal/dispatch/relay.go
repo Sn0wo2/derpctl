@@ -20,13 +20,18 @@ type RelayPair struct {
 	legs   [2]*transport.Session
 }
 
-func (d *Dispatcher) OpenRelay(nodes [2]key.NodePublic, addrs [2]netip.AddrPort) transport.Flow {
+type RelayGate struct {
+	*Dispatcher
+	UserID uint
+}
+
+func (d RelayGate) OpenRelay(nodes [2]key.NodePublic, addrs [2]netip.AddrPort) transport.Flow {
 	now := time.Now().UTC()
 
-	p := &RelayPair{d: d}
+	p := &RelayPair{d: d.Dispatcher}
 	for i, node := range nodes {
 		p.legs[i] = &transport.Session{
-			ID: rand.Text(), Remote: addrs[i].String(), Transport: wire.TransportRelay,
+			RelayUserID: d.UserID, ID: rand.Text(), Remote: addrs[i].String(), Transport: wire.TransportRelay,
 			Started: now, Key: node.String(), Stop: p.Close,
 		}
 	}

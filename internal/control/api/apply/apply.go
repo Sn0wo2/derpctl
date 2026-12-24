@@ -143,6 +143,9 @@ func Device(in *wire.DeviceInput, tx *gorm.DB, d *storage.Device) error {
 	}
 
 	if in.UserID.IsSpecified() {
+		if d.OAuthNode != "" {
+			return httpx.Invalid("OAuth device owner is managed by relay configuration")
+		}
 		var id *uint
 
 		if !in.UserID.IsNull() {

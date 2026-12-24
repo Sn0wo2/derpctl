@@ -93,7 +93,7 @@ func (h *Handler) Register(g *echo.Group) {
 		}
 
 		var active int64
-		if err := h.DB.Model(&storage.Device{}).Where("source = ? AND active = ?", in.Source, true).Count(&active).Error; err != nil {
+		if err := h.DB.Model(&storage.Device{}).Where("COALESCE(o_auth_node, '') = '' AND source = ? AND active = ?", in.Source, true).Count(&active).Error; err != nil {
 			return err
 		}
 
@@ -110,7 +110,7 @@ func (h *Handler) Register(g *echo.Group) {
 				switch {
 				case lookup != nil && !errors.Is(lookup, gorm.ErrRecordNotFound):
 					return lookup
-				case lookup == nil && d.Source != in.Source:
+				case lookup == nil && (d.OAuthNode != "" || d.Source != in.Source):
 					res.Conflicts++
 					msg := fmt.Sprintf("device %s already belongs to source %q (#%d)", e.key, d.Source, d.ID)
 					warn("%s", msg)
@@ -202,7 +202,7 @@ func (h *Handler) Register(g *echo.Group) {
 			}
 
 			var activeNow int64
-			if err := tx.Model(&storage.Device{}).Where("source = ? AND active = ?", in.Source, true).Count(&activeNow).Error; err != nil {
+			if err := tx.Model(&storage.Device{}).Where("COALESCE(o_auth_node, '') = '' AND source = ? AND active = ?", in.Source, true).Count(&activeNow).Error; err != nil {
 				return err
 			}
 
@@ -212,7 +212,7 @@ func (h *Handler) Register(g *echo.Group) {
 
 			if in.DeactivateMissing {
 				var stale []storage.Device
-				if err := tx.Where("source = ? AND active = ?", in.Source, true).Find(&stale).Error; err != nil {
+				if err := tx.Where("COALESCE(o_auth_node, '') = '' AND source = ? AND active = ?", in.Source, true).Find(&stale).Error; err != nil {
 					return err
 				}
 

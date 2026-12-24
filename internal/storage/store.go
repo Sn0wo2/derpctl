@@ -45,16 +45,18 @@ type User struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 type Device struct {
-	ID        uint       `gorm:"primaryKey"                   json:"id"`
-	UserID    *uint      `gorm:"index"                        json:"user_id,omitempty"`
-	Name      string     `gorm:"size:256"                     json:"name"`
-	NodeKey   string     `gorm:"size:80;uniqueIndex;not null" json:"node_key"`
-	Note      string     `json:"note"`
-	Source    string     `gorm:"size:16;not null"             json:"source"`
-	Active    bool       `json:"active"`
-	Banned    bool       `json:"banned"`
-	BanReason string     `json:"ban_reason,omitempty"`
-	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	OAuthNode  string     `json:"-"`
+	OAuthUntil *time.Time `json:"-"`
+	ID         uint       `gorm:"primaryKey"                   json:"id"`
+	UserID     *uint      `gorm:"index"                        json:"user_id,omitempty"`
+	Name       string     `gorm:"size:256"                     json:"name"`
+	NodeKey    string     `gorm:"size:80;uniqueIndex;not null" json:"node_key"`
+	Note       string     `json:"note"`
+	Source     string     `gorm:"size:16;not null"             json:"source"`
+	Active     bool       `json:"active"`
+	Banned     bool       `json:"banned"`
+	BanReason  string     `json:"ban_reason,omitempty"`
+	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
 	Limits
 	Usage
 	KickSeq    int64      `json:"kick_seq"`
@@ -212,15 +214,18 @@ func MonthlyBoundary(year int, month time.Month, day int) time.Time {
 func (d *Device) Allowed(u *User, now time.Time) bool {
 	until := d.ValidUntil(u)
 
-	return d.Active && !d.Banned && !d.Exceeded(d.Usage) && (until == nil || now.Before(*until)) && (u == nil || (!u.Banned && !u.Exceeded(u.Usage)))
+	return (d.OAuthNode == "" || (u != nil && d.OAuthUntil != nil)) && d.Active && !d.Banned && !d.Exceeded(d.Usage) && (until == nil || now.Before(*until)) && (u == nil || (!u.Banned && !u.Exceeded(u.Usage)))
 }
 
 func (d *Device) ValidUntil(u *User) *time.Time {
-	if u == nil || u.ExpiresAt == nil || (d.ExpiresAt != nil && d.ExpiresAt.Before(*u.ExpiresAt)) {
-		return d.ExpiresAt
+	until := d.ExpiresAt
+	if u != nil && u.ExpiresAt != nil && (until == nil || u.ExpiresAt.Before(*until)) {
+		until = u.ExpiresAt
 	}
-
-	return u.ExpiresAt
+	if d.OAuthUntil != nil && (until == nil || d.OAuthUntil.Before(*until)) {
+		until = d.OAuthUntil
+	}
+	return until
 }
 
 func (w *Worker) Online(now time.Time) bool {

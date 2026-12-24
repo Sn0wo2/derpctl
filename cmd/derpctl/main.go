@@ -19,6 +19,7 @@ import (
 	"github.com/Sn0wo2/derpctl/internal/common/cli"
 	netx "github.com/Sn0wo2/derpctl/internal/common/netx"
 	"github.com/Sn0wo2/derpctl/internal/core"
+	"github.com/Sn0wo2/derpctl/internal/outbound"
 	"github.com/Sn0wo2/derpctl/internal/storage"
 	"github.com/Sn0wo2/ordo"
 	"github.com/Sn0wo2/ordo/format/env"
@@ -100,6 +101,7 @@ func main() {
 	}
 
 	var mcfg core.ManagerConfig
+	var relayPath string
 
 	managerCmd := &cobra.Command{
 		Use:   "manager",
@@ -110,12 +112,18 @@ func main() {
 				return err
 			}
 
+			relays, err := outbound.LoadRelays(relayPath, "")
+			if err != nil {
+				return err
+			}
+			mcfg.Relays = relays
 			mcfg.Version = version
 
 			return run(core.NewManager(mcfg))
 		},
 	}
 	bindManagerFlags(managerCmd.Flags(), &mcfg, "sqlite://derpctl.db")
+	managerCmd.Flags().StringVar(&relayPath, "relay-config", "", "JSON file with per-user Tailscale OAuth bindings for device sync")
 
 	var wcfg core.WorkerConfig
 
@@ -183,13 +191,13 @@ func main() {
 				}
 			}
 
-			m := core.NewManager(acfg)
-
 			w, err := core.NewWorker(awcfg)
 			if err != nil {
 				return err
 			}
 
+			acfg.Relays = w.Relays
+			m := core.NewManager(acfg)
 			register := nodus.Func(func(*nodus.Context) error {
 				spec.APIURL, spec.APIToken = awcfg.Listen, awcfg.APIToken
 				if !netx.IsUnix(awcfg.Listen) {

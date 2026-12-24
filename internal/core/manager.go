@@ -16,6 +16,7 @@ import (
 	"github.com/Sn0wo2/derpctl/internal/control"
 	"github.com/Sn0wo2/derpctl/internal/control/api"
 	"github.com/Sn0wo2/derpctl/internal/control/api/apply"
+	"github.com/Sn0wo2/derpctl/internal/outbound"
 	"github.com/Sn0wo2/derpctl/internal/storage"
 	"github.com/Sn0wo2/derpctl/internal/transport"
 	"github.com/labstack/echo/v5"
@@ -37,6 +38,7 @@ var DefaultControlConfig = control.ControlConfig{
 }
 
 type ManagerConfig struct {
+	Relays            []outbound.RelayConfig
 	Listen            string
 	DB                string
 	AdminToken        string
@@ -118,6 +120,10 @@ func (m *Manager) Enable(app *nodus.Context) error {
 	}
 
 	if err := control.NewControl(database, m.engine, m.cfg.Sync).Enable(app); err != nil {
+		return err
+	}
+
+	if err := m.SyncTailnets(app); err != nil {
 		return err
 	}
 

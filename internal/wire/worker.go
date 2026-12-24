@@ -32,6 +32,7 @@ type DevicePolicy struct {
 }
 
 type WorkerInfo struct {
+	VerifyClients   bool      `json:"verify_clients,omitempty"`
 	Version         string    `json:"version"`
 	PublicKey       string    `json:"public_key"`
 	BootID          string    `json:"boot_id"`

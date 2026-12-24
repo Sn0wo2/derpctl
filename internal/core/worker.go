@@ -16,6 +16,7 @@ import (
 	"github.com/Sn0wo2/derpctl/internal/router"
 	"github.com/Sn0wo2/derpctl/internal/stats"
 	"github.com/Sn0wo2/derpctl/internal/wire"
+	"github.com/Sn0wo2/udprelay"
 	"github.com/labstack/echo/v5"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/veynu/nodus"
@@ -25,6 +26,8 @@ type WorkerConfig struct {
 	DataDir                      string
 	Listen                       string
 	APIToken                     string
+	VerifyClients                bool
+	VerifyClientURL              string
 	STUNListen                   string
 	RelayConfigPath              string
 	FlushInterval, SweepInterval time.Duration
@@ -63,7 +66,7 @@ type Worker struct {
 	ledger   *stats.Ledger
 	metrics  *stats.WorkerMetrics
 	inbound  *inbound.Server
-	relays   []outbound.RelayConfig
+	Relays   []outbound.RelayConfig
 }
 
 func NewWorker(cfg WorkerConfig) (*Worker, error) {
@@ -79,17 +82,17 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 
 	return &Worker{
 		cfg:    cfg,
-		relays: relays,
-		info:   wire.WorkerInfo{Version: cfg.Version, BootID: rand.Text(), StartedAt: time.Now().UTC()},
+		Relays: relays,
+		info:   wire.WorkerInfo{VerifyClients: cfg.VerifyClients || cfg.VerifyClientURL != "", Version: cfg.Version, BootID: rand.Text(), StartedAt: time.Now().UTC()},
 	}, nil
 }
 
 func (w *Worker) Addr() string { return w.inbound.Addr() }
 
 func (w *Worker) Snapshot() wire.WorkerInfo {
-	w.info.AppliedRevision = w.router.Revision()
-
-	return w.info
+	info := w.info
+	info.AppliedRevision = w.router.Revision()
+	return info
 }
 
 func (w *Worker) Enable(app *nodus.Context) error {
@@ -137,7 +140,7 @@ func (w *Worker) Enable(app *nodus.Context) error {
 		control.NewWorkerAPI(app, w.cfg.APIToken, w.Snapshot, w.router, w.dispatch, w.ledger, w.metrics, w.inbound.DERP()).Register(e)
 	}
 
-	if err := outbound.NewSupervisor(w.cfg.DataDir, w.relays, w.dispatch).Enable(app); err != nil {
+	if err := outbound.NewSupervisor(w.cfg.DataDir, w.Relays, func(id uint) udprelay.Gate { return dispatch.RelayGate{Dispatcher: w.dispatch, UserID: id} }).Enable(app); err != nil {
 		return err
 	}
 

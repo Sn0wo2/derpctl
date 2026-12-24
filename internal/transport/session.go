@@ -8,8 +8,10 @@ import (
 )
 
 type Session struct {
-	Stop   func()
-	Expiry atomic.Pointer[time.Time]
+	Verified    bool
+	RelayUserID uint
+	Stop        func()
+	Expiry      atomic.Pointer[time.Time]
 
 	ID        string
 	Remote    string

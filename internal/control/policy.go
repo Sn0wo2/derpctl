@@ -62,7 +62,7 @@ type Candidate struct {
 
 var (
 	policyDeviceColumns = []string{
-		"id", "node_key", "user_id", "active", "banned", "expires_at", "kick_seq",
+		"id", "o_auth_node", "o_auth_until", "node_key", "user_id", "active", "banned", "expires_at", "kick_seq",
 		"quota_bytes", "quota_mode", "quota_reset", "quota_reset_day", "quota_used_up", "quota_used_down",
 		"rate_up_bps", "rate_down_bps",
 	}
