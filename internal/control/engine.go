@@ -2,9 +2,12 @@ package control
 
 import (
 	"cmp"
+	"slices"
 	"time"
 
+	"github.com/Sn0wo2/derpctl/internal/dispatch"
 	"github.com/Sn0wo2/derpctl/internal/stats"
+	"github.com/Sn0wo2/derpctl/internal/wire"
 	"github.com/veynu/nodus"
 	"gorm.io/gorm"
 )
@@ -37,17 +40,16 @@ func (c Config) Normalize() Config {
 type Engine struct {
 	*PolicyEngine
 	*stats.Accounting
-	*stats.LiveRegistry
+
 	sched *stats.Scheduler
 }
 
-func NewEngine(db *gorm.DB, cfg Config) *Engine {
+func NewEngine(db *gorm.DB, cfg Config, workerID uint, dispatcher *dispatch.Dispatcher) *Engine {
 	e := &Engine{
-		PolicyEngine: &PolicyEngine{db: db, cfg: cfg, dirty: make(chan struct{}, 1)},
-		LiveRegistry: new(stats.LiveRegistry),
+		PolicyEngine: &PolicyEngine{db: db, cfg: cfg, workerID: workerID, dispatch: dispatcher, dirty: make(chan struct{}, 1)},
 	}
 	e.Accounting = &stats.Accounting{
-		DB: db, Registry: e.LiveRegistry, NotifyChange: e.Changed,
+		DB: db, NotifyChange: e.Changed,
 		HourlyRetention: cfg.HourlyRetention, DailyRetention: cfg.DailyRetention,
 	}
 	e.sched = &stats.Scheduler{
@@ -56,16 +58,32 @@ func NewEngine(db *gorm.DB, cfg Config) *Engine {
 			HourlyRetention: cfg.HourlyRetention, DailyRetention: cfg.DailyRetention,
 			SessionRetention: cfg.SessionRetention, ScheduleInterval: cfg.ScheduleInterval,
 		},
-		Live: e.LiveRegistry, Changed: e.Changed,
+		Changed: e.Changed,
 	}
 
 	return e
 }
 
 func (e *Engine) Enable(app *nodus.Context) error {
+	if err := e.Recompute(app); err != nil {
+		return err
+	}
+
 	if err := app.Go(e.sched.ScheduleLoop); err != nil {
 		return err
 	}
 
 	return app.Go(e.PolicyLoop)
+}
+
+func (e *Engine) Live() []wire.LiveConn {
+	conns := e.dispatch.LiveConns()
+	slices.SortFunc(conns, func(a, b wire.Conn) int { return cmp.Or(a.StartedAt.Compare(b.StartedAt), cmp.Compare(a.ID, b.ID)) })
+
+	out := make([]wire.LiveConn, len(conns))
+	for i, c := range conns {
+		out[i] = wire.LiveConn{WorkerID: e.workerID, Conn: c}
+	}
+
+	return out
 }

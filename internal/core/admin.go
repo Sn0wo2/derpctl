@@ -4,20 +4,18 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
-	"encoding/base64"
 	"errors"
 	"net"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/Sn0wo2/caelum"
 	"github.com/Sn0wo2/derpctl/internal/control"
 	"github.com/Sn0wo2/derpctl/internal/control/api"
 	"github.com/Sn0wo2/derpctl/internal/control/api/apply"
-	"github.com/Sn0wo2/derpctl/internal/outbound"
 	"github.com/Sn0wo2/derpctl/internal/storage"
 	"github.com/Sn0wo2/derpctl/internal/transport"
+	"github.com/Sn0wo2/derpctl/internal/wire"
 	"github.com/labstack/echo/v5"
 	"github.com/veynu/nodus"
 	"gorm.io/gorm"
@@ -31,43 +29,24 @@ const (
 	DefaultShutdownTimeout   = 5 * time.Second
 )
 
-var DefaultControlConfig = control.ControlConfig{
-	PullInterval: 5 * time.Second, RequestTimeout: 30 * time.Second,
-}
-
-type ManagerConfig struct {
-	Relays            []outbound.RelayConfig
+type AdminConfig struct {
+	Local             storage.Worker
 	Listen            string
 	DB                string
 	AdminToken        string
 	ReadHeaderTimeout time.Duration
 	ShutdownTimeout   time.Duration
 	control.Config
-	Sync    control.ControlConfig
-	Version string
 }
 
-type Manager struct {
-	cfg    ManagerConfig
-	db     *gorm.DB
-	engine *control.Engine
-}
-
-func NewManager(cfg ManagerConfig) *Manager {
+func (w *Worker) StartAdmin(app *nodus.Context) error {
+	cfg := w.cfg.Admin
 	cfg.Listen = cmp.Or(cfg.Listen, DefaultListen)
 	cfg.ReadHeaderTimeout = cmp.Or(max(cfg.ReadHeaderTimeout, 0), DefaultReadHeaderTimeout)
 	cfg.ShutdownTimeout = cmp.Or(max(cfg.ShutdownTimeout, 0), DefaultShutdownTimeout)
 	cfg.Config = cfg.Normalize()
-	cfg.Sync = control.ControlConfig{
-		PullInterval:   cmp.Or(max(cfg.Sync.PullInterval, 0), DefaultControlConfig.PullInterval),
-		RequestTimeout: cmp.Or(max(cfg.Sync.RequestTimeout, 0), DefaultControlConfig.RequestTimeout),
-	}
 
-	return &Manager{cfg: cfg}
-}
-
-func (m *Manager) Enable(app *nodus.Context) error {
-	database, err := storage.Open(app, m.cfg.DB)
+	database, err := storage.Open(app, cfg.DB)
 	if err != nil {
 		return err
 	}
@@ -76,17 +55,14 @@ func (m *Manager) Enable(app *nodus.Context) error {
 		return err
 	}
 
-	adminToken := m.cfg.AdminToken
+	adminToken := cfg.AdminToken
 	if adminToken == "" {
 		if adminToken, err = storage.GetSetting(database, settingAdminToken); err != nil {
 			return err
 		}
 
 		if adminToken == "" {
-			raw := make([]byte, 24)
-			_, _ = rand.Read(raw)
-
-			adminToken = "dctl_a_" + base64.RawURLEncoding.EncodeToString(raw)
+			adminToken = "dctl_a_" + rand.Text()
 			if err := storage.SetSetting(database, settingAdminToken, adminToken); err != nil {
 				return err
 			}
@@ -95,50 +71,18 @@ func (m *Manager) Enable(app *nodus.Context) error {
 		}
 	}
 
-	ln, err := transport.Listen(app, m.cfg.Listen)
+	ln, err := transport.Listen(app, cfg.Listen)
 	if err != nil {
 		return err
 	}
 
-	m.db = database
+	w.db = database
 
-	m.engine = control.NewEngine(database, m.cfg.Config)
-	if err := m.engine.Enable(app); err != nil {
-		return err
-	}
+	spec := cfg.Local
 
-	if err := control.NewControl(database, m.engine, m.cfg.Sync).Enable(app); err != nil {
-		return err
-	}
+	var localID uint
 
-	if err := m.SyncTailnets(app); err != nil {
-		return err
-	}
-
-	e := api.New(api.Config{
-		Source: m.engine, DB: database, AdminToken: adminToken,
-		Version: m.cfg.Version,
-	})
-
-	return app.Go(func(ctx context.Context) error {
-		_ = caelum.Info("manager listening", caelum.String("addr", ln.Addr().String()))
-
-		return (echo.StartConfig{
-			Listener: ln, HideBanner: true, GracefulTimeout: m.cfg.ShutdownTimeout,
-			BeforeServeFunc: func(s *http.Server) error {
-				s.ReadHeaderTimeout = m.cfg.ReadHeaderTimeout
-				s.BaseContext = func(net.Listener) context.Context { return app }
-
-				return nil
-			},
-		}).Start(ctx, e)
-	})
-}
-
-func (m *Manager) EnsureWorker(spec storage.Worker) error {
-	spec.Name = strings.TrimSpace(spec.Name)
-
-	err := m.db.Transaction(func(tx *gorm.DB) error {
+	err = w.db.Transaction(func(tx *gorm.DB) error {
 		var worker storage.Worker
 
 		err := tx.Where("name = ?", spec.Name).Take(&worker).Error
@@ -151,9 +95,8 @@ func (m *Manager) EnsureWorker(spec storage.Worker) error {
 		case err != nil:
 			return err
 		default:
-			worker.APIURL, worker.APIToken = spec.APIURL, spec.APIToken
 			worker.HostName, worker.IPv4, worker.IPv6 = spec.HostName, spec.IPv4, spec.IPv6
-			worker.CertName = spec.CertName
+
 			worker.STUNPort, worker.DERPPort, worker.CanPort80 = spec.STUNPort, spec.DERPPort, spec.CanPort80
 			worker.RegionID = cmp.Or(spec.RegionID, worker.RegionID)
 			worker.RegionCode = cmp.Or(spec.RegionCode, worker.RegionCode)
@@ -166,16 +109,79 @@ func (m *Manager) EnsureWorker(spec storage.Worker) error {
 		}
 
 		if created {
-			return tx.Create(&worker).Error
+			err = tx.Create(&worker).Error
+		} else {
+			err = tx.Model(&worker).Select(apply.WorkerColumns).Updates(&worker).Error
 		}
 
-		return tx.Model(&worker).Select(apply.WorkerColumns).Updates(&worker).Error
+		localID = worker.ID
+
+		return err
 	})
 	if err != nil {
 		return err
 	}
 
-	m.engine.Changed()
+	w.engine = control.NewEngine(database, cfg.Config, localID, w.dispatch)
+	if err := w.SyncTailnets(app); err != nil {
+		return err
+	}
 
-	return nil
+	if err := w.engine.Enable(app); err != nil {
+		return err
+	}
+
+	if err := app.Go(func(ctx context.Context) error {
+		tick := time.NewTicker(w.cfg.FlushInterval)
+		defer tick.Stop()
+
+		for ctx.Err() == nil {
+			records, err := w.ledger.Read(wire.MaxRecords)
+			if err == nil {
+				info := w.info
+				info.AppliedRevision = w.router.Revision()
+
+				var ack int64
+
+				ack, err = w.engine.Ingest(ctx, localID, "local", &wire.RecordsResponse{StreamID: w.ledger.StreamID, Info: info, Records: records})
+				if err == nil && len(records) > 0 && ack > 0 {
+					err = w.ledger.Ack(ack)
+				}
+			}
+
+			if err != nil && ctx.Err() == nil {
+				_ = caelum.Warn("local accounting failed", caelum.Err(err))
+			} else if len(records) == wire.MaxRecords {
+				continue
+			}
+
+			select {
+			case <-ctx.Done():
+			case <-tick.C:
+			}
+		}
+
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	e := api.New(api.Config{
+		Source: w.engine, DB: database, AdminToken: adminToken,
+		Version: w.cfg.Version, LocalID: localID,
+	})
+
+	return app.Go(func(ctx context.Context) error {
+		_ = caelum.Info("worker admin API listening", caelum.String("addr", ln.Addr().String()))
+
+		return (echo.StartConfig{
+			Listener: ln, HideBanner: true, GracefulTimeout: cfg.ShutdownTimeout,
+			BeforeServeFunc: func(s *http.Server) error {
+				s.ReadHeaderTimeout = cfg.ReadHeaderTimeout
+				s.BaseContext = func(net.Listener) context.Context { return app }
+
+				return nil
+			},
+		}).Start(ctx, e)
+	})
 }

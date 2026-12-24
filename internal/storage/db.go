@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Sn0wo2/agnosco"
 	"github.com/glebarez/sqlite"
 	"github.com/samber/lo"
 	"github.com/veynu/nodus"
@@ -24,26 +23,17 @@ type InvalidError string
 
 func (e InvalidError) Error() string { return string(e) }
 
-var drivers = agnosco.NewRegistry[gorm.Dialector]()
-
-func init() {
-	drivers.Register(agnosco.Driver[gorm.Dialector]{Name: "sqlite", Schemes: []string{"sqlite", "sqlite3"}, Open: func(dsn string) gorm.Dialector {
-		_, path, _ := strings.Cut(dsn, "://")
-		if !strings.Contains(path, "?") {
-			path += "?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_txlock=immediate"
-		}
-
-		return sqlite.Open(path)
-	}})
-}
-
 func Open(app *nodus.Context, dsn string) (*gorm.DB, error) {
-	dialector, err := drivers.Open(dsn)
-	if err != nil {
-		return nil, err
+	path, ok := strings.CutPrefix(dsn, "sqlite://")
+	if !ok || path == "" {
+		return nil, errors.New("expected sqlite://path/to/file.db")
 	}
 
-	database, err := gorm.Open(dialector, &gorm.Config{Logger: logger.Discard, SkipDefaultTransaction: true, NowFunc: func() time.Time { return time.Now().UTC() }})
+	if !strings.Contains(path, "?") {
+		path += "?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_txlock=immediate"
+	}
+
+	database, err := gorm.Open(sqlite.Open(path), &gorm.Config{Logger: logger.Discard, SkipDefaultTransaction: true, NowFunc: func() time.Time { return time.Now().UTC() }})
 	if err != nil {
 		return nil, err
 	}

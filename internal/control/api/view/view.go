@@ -150,7 +150,7 @@ func (v View) Workers(rows []storage.Worker) ([]wire.WorkerView, error) {
 	for i, w := range rows {
 		out[i] = wire.WorkerView{
 			ID: w.ID, Name: w.Name, Enabled: w.Enabled,
-			APIURL: w.APIURL, RegionID: w.RegionID, RegionCode: w.RegionCode,
+			RegionID: w.RegionID, RegionCode: w.RegionCode,
 			RegionName: w.RegionName, HostName: w.HostName, IPv4: w.IPv4,
 			IPv6: w.IPv6, STUNPort: w.STUNPort, DERPPort: w.DERPPort,
 			STUNOnly: w.STUNOnly, CanPort80: w.CanPort80, CertName: w.CertName,
@@ -159,7 +159,7 @@ func (v View) Workers(rows []storage.Worker) ([]wire.WorkerView, error) {
 			TotalUp: w.TotalUp, TotalDown: w.TotalDown, CreatedAt: w.CreatedAt,
 			UpdatedAt: w.UpdatedAt,
 		}
-		out[i].Online, out[i].Connections, out[i].HasAPIToken = w.Online(now), conns[w.ID], w.APIToken != ""
+		out[i].Online, out[i].Connections = w.Online(now), conns[w.ID]
 	}
 
 	return out, nil

@@ -2,7 +2,6 @@ package core
 
 import (
 	"cmp"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +11,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/Sn0wo2/derpctl/internal/control"
 	"github.com/Sn0wo2/derpctl/internal/dispatch"
 	"github.com/Sn0wo2/derpctl/internal/inbound"
 	"github.com/Sn0wo2/derpctl/internal/outbound"
@@ -20,13 +20,16 @@ import (
 	"github.com/Sn0wo2/derpctl/internal/wire"
 	"github.com/Sn0wo2/udprelay"
 	"github.com/veynu/nodus"
+	"gorm.io/gorm"
 	"tailscale.com/atomicfile"
 	"tailscale.com/types/key"
 )
 
 type WorkerConfig struct {
 	inbound.Config
-	DataDir, APIToken, RelayConfigPath, Version string
+	Admin                             AdminConfig
+	AllowVerifiedUnregistered         bool
+	DataDir, RelayConfigPath, Version string
 }
 
 var DefaultWorkerConfig = inbound.Config{
@@ -38,6 +41,8 @@ var DefaultWorkerConfig = inbound.Config{
 }
 
 type Worker struct {
+	db       *gorm.DB
+	engine   *control.Engine
 	cfg      WorkerConfig
 	info     wire.WorkerInfo
 	router   *router.Router
@@ -50,6 +55,10 @@ type Worker struct {
 func NewWorker(cfg WorkerConfig) (*Worker, error) {
 	if cfg.DataDir == "" {
 		return nil, errors.New("data dir is required")
+	}
+
+	if cfg.AllowVerifiedUnregistered && !cfg.VerifyClients && cfg.VerifyClientURL == "" {
+		return nil, errors.New("allow-verified-unregistered requires verify-clients or verify-client-url")
 	}
 
 	if cfg.VerifyClientURL != "" {
@@ -65,6 +74,12 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 	cfg.TCPWriteTimeout = cmp.Or(max(cfg.TCPWriteTimeout, 0), DefaultWorkerConfig.TCPWriteTimeout)
 	cfg.ReadHeaderTimeout = cmp.Or(max(cfg.ReadHeaderTimeout, 0), DefaultWorkerConfig.ReadHeaderTimeout)
 
+	if cfg.Admin.DB == "" {
+		cfg.Admin.DB = "sqlite://" + filepath.Join(cfg.DataDir, "derpctl.db")
+	}
+
+	cfg.DataDir = filepath.Join(cfg.DataDir, "worker")
+
 	relays, err := outbound.LoadRelays(cfg.RelayConfigPath, cfg.DataDir)
 	if err != nil {
 		return nil, err
@@ -73,7 +88,7 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 	return &Worker{
 		cfg:    cfg,
 		Relays: relays,
-		info:   wire.WorkerInfo{VerifyClients: cfg.VerifyClients || cfg.VerifyClientURL != "", Version: cfg.Version, BootID: rand.Text(), StartedAt: time.Now().UTC()},
+		info:   wire.WorkerInfo{Version: cfg.Version},
 	}, nil
 }
 
@@ -119,10 +134,13 @@ func (w *Worker) Enable(app *nodus.Context) error {
 		return err
 	}
 
-	w.router = router.New(filepath.Join(w.cfg.DataDir, "policy.json"), app.Active, func() bool { return w.dispatch.Blocked() })
-	w.router.RequirePolicy = w.info.VerifyClients && w.cfg.APIToken != ""
+	w.router = router.New(app.Active, func() bool { return w.dispatch.Blocked() })
+	w.router.AllowVerifiedUnregistered = w.cfg.AllowVerifiedUnregistered
+
 	w.dispatch = dispatch.New(app, w.ledger, w.router)
-	w.router.Restore(w.dispatch.SnapshotConns(), w.dispatch.Kick)
+	if err := w.StartAdmin(app); err != nil {
+		return err
+	}
 
 	w.Server = inbound.Server{Config: w.cfg.Config, Dispatcher: w.dispatch}
 
@@ -130,5 +148,5 @@ func (w *Worker) Enable(app *nodus.Context) error {
 		return err
 	}
 
-	return w.Start(app, identity.PrivateKey, w.RegisterAPI)
+	return w.Start(app, identity.PrivateKey)
 }

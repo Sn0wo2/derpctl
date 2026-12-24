@@ -3,10 +3,6 @@ package router
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
-	"errors"
-	"io/fs"
-	"os"
 	"sync"
 	"time"
 
@@ -14,7 +10,6 @@ import (
 	"github.com/Sn0wo2/derpctl/internal/common"
 	"github.com/Sn0wo2/derpctl/internal/transport"
 	"github.com/Sn0wo2/derpctl/internal/wire"
-	"tailscale.com/atomicfile"
 )
 
 type Kicker func(*transport.Session, string)
@@ -29,18 +24,19 @@ func (d Device) Expired(now time.Time) bool {
 }
 
 type Router struct {
-	RequirePolicy bool
-	verification  *wire.Verification
-	policyMu      sync.Mutex
-	devices       map[string]Device
-	policyPath    string
-	revision      int64
-	active        func() bool
-	blocked       func() bool
+	AllowVerifiedUnregistered bool
+
+	verification *wire.Verification
+	policyMu     sync.Mutex
+	devices      map[string]Device
+
+	revision int64
+	active   func() bool
+	blocked  func() bool
 }
 
-func New(policyPath string, active, blocked func() bool) *Router {
-	return &Router{policyPath: policyPath, active: active, blocked: blocked}
+func New(active, blocked func() bool) *Router {
+	return &Router{active: active, blocked: blocked}
 }
 
 func (r *Router) Revision() int64 {
@@ -48,63 +44,6 @@ func (r *Router) Revision() int64 {
 	defer r.policyMu.Unlock()
 
 	return r.revision
-}
-
-func (r *Router) Restore(conns map[string]*transport.Session, kick Kicker) {
-	var p wire.Policy
-
-	data, err := os.ReadFile(r.policyPath)
-	if errors.Is(err, fs.ErrNotExist) {
-		return
-	}
-
-	if err == nil {
-		err = json.Unmarshal(data, &p)
-	}
-
-	if err != nil {
-		_ = caelum.Warn("ignoring unreadable policy cache", caelum.String("path", r.policyPath), caelum.Err(err))
-
-		return
-	}
-
-	r.policyMu.Lock()
-	defer r.policyMu.Unlock()
-
-	r.apply(p, conns, kick)
-
-	if r.RequirePolicy && p.Verification == nil {
-		r.revision = 0
-	}
-}
-
-func (r *Router) Apply(p wire.Policy, conns map[string]*transport.Session, kick Kicker) {
-	r.policyMu.Lock()
-	defer r.policyMu.Unlock()
-
-	r.apply(p, conns, kick)
-}
-
-func (r *Router) Update(p wire.Policy, conns map[string]*transport.Session, kick Kicker) error {
-	r.policyMu.Lock()
-	defer r.policyMu.Unlock()
-
-	if p.Revision <= r.revision {
-		return nil
-	}
-
-	data, err := json.Marshal(p)
-	if err != nil {
-		return err
-	}
-
-	if err := atomicfile.WriteFile(r.policyPath, data, 0o600); err != nil {
-		return err
-	}
-
-	r.apply(p, conns, kick)
-
-	return nil
 }
 
 func (r *Router) Expired(c *transport.Session, now time.Time) bool {
@@ -125,8 +64,9 @@ func (r *Router) Authorize(c *transport.Session, nodeKey string, now time.Time) 
 		return false
 	}
 
-	if !ok && (r.revision != 0 || r.RequirePolicy) {
-		if !c.Verified || r.verification == nil {
+	if !ok {
+		verified := r.AllowVerifiedUnregistered && c.Verified && c.Transport != wire.TransportRelay
+		if !verified || r.verification == nil {
 			return false
 		}
 
@@ -143,7 +83,14 @@ func (r *Router) Authorize(c *transport.Session, nodeKey string, now time.Time) 
 	return true
 }
 
-func (r *Router) apply(p wire.Policy, conns map[string]*transport.Session, kick Kicker) {
+func (r *Router) Update(p wire.Policy, conns map[string]*transport.Session, kick Kicker) {
+	r.policyMu.Lock()
+	defer r.policyMu.Unlock()
+
+	if p.Revision <= r.revision {
+		return
+	}
+
 	devices := make(map[string]Device, len(p.Devices))
 	for _, d := range p.Devices {
 		k, err := common.NormalizeNodeKey(d.NodeKey)
@@ -182,7 +129,7 @@ func (r *Router) apply(p wire.Policy, conns map[string]*transport.Session, kick 
 		}
 
 		d, ok := devices[c.Key]
-		if !ok && c.Verified && p.Verification != nil {
+		if !ok && r.AllowVerifiedUnregistered && c.Verified && c.Transport != wire.TransportRelay && p.Verification != nil {
 			sum := sha256.Sum256([]byte(c.Key))
 			if _, wasManaged := old[c.Key]; !wasManaged && !p.Verification.Denied[hex.EncodeToString(sum[:])] {
 				continue

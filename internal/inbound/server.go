@@ -12,6 +12,7 @@ import (
 	"github.com/Sn0wo2/derpctl/internal/control/api/httpx"
 	"github.com/Sn0wo2/derpctl/internal/dispatch"
 	"github.com/Sn0wo2/derpctl/internal/transport"
+	"github.com/go-resty/resty/v2"
 	"github.com/labstack/echo/v5"
 	"github.com/veynu/nodus"
 	"tailscale.com/derp/derpserver"
@@ -31,15 +32,28 @@ type Config struct {
 
 type Server struct {
 	Config
-	derp       *derpserver.Server
-	stun       *stunserver.STUNServer
-	Addr       net.Addr
+	derp     *derpserver.Server
+	verifier *resty.Client
+	stun     *stunserver.STUNServer
+
 	Dispatcher *dispatch.Dispatcher
 }
 
-func (s *Server) Start(app *nodus.Context, privateKey key.NodePrivate, register func(*echo.Echo, *nodus.Context)) error {
+func (s *Server) Start(app *nodus.Context, privateKey key.NodePrivate) error {
 	if err := transport.InstallAdmitTransport(); err != nil {
 		return err
+	}
+
+	if s.VerifyClientURL != "" {
+		s.verifier = resty.New().SetRedirectPolicy(resty.NoRedirectPolicy()).SetResponseBodyLimit(4096)
+
+		if err := app.BeforeCleanup(func() error {
+			s.verifier.GetClient().CloseIdleConnections()
+
+			return nil
+		}); err != nil {
+			return err
+		}
 	}
 
 	s.derp = derpserver.New(privateKey, func(format string, args ...any) {
@@ -54,8 +68,6 @@ func (s *Server) Start(app *nodus.Context, privateKey key.NodePrivate, register 
 	if err != nil {
 		return err
 	}
-
-	s.Addr = ln.Addr()
 
 	if s.STUNListen != "" {
 		s.stun = stunserver.New(app)
@@ -128,7 +140,6 @@ func (s *Server) Start(app *nodus.Context, privateKey key.NodePrivate, register 
 	e.Any("/derp/probe", probe)
 	e.Any("/derp/latency-check", probe)
 	e.Any("/generate_204", echo.WrapHandler(http.HandlerFunc(derpserver.ServeNoContent)))
-	register(e, app)
 
 	return app.Go(func(ctx context.Context) error {
 		return echo.StartConfig{

@@ -23,7 +23,6 @@ const insertBatch, lookupBatch = 16, 500
 type Accounting struct {
 	DB                              *gorm.DB
 	HourlyRetention, DailyRetention time.Duration
-	Registry                        *LiveRegistry
 	NotifyChange                    func()
 	workerLocks                     [64]sync.Mutex
 }
@@ -40,8 +39,8 @@ func getOrNew[K comparable, V any](m map[K]*V, key K) *V {
 
 var (
 	errWorkerGone  = errors.New("worker no longer exists")
-	deviceColumns  = []string{"id", "node_key", "user_id", "quota_bytes", "quota_mode", "quota_reset", "quota_reset_day", "rate_up_bps", "rate_down_bps", "quota_used_up", "quota_used_down"}
-	userColumns    = []string{"id", "quota_bytes", "quota_mode", "quota_reset", "quota_reset_day", "rate_up_bps", "rate_down_bps", "quota_used_up", "quota_used_down"}
+	deviceColumns  = []string{"id", "node_key", "user_id", "quota_bytes", "quota_mode", "quota_reset", "quota_reset_day", "quota_period_start", "rate_up_bps", "rate_down_bps", "quota_used_up", "quota_used_down"}
+	userColumns    = []string{"id", "quota_bytes", "quota_mode", "quota_reset", "quota_reset_day", "quota_period_start", "rate_up_bps", "rate_down_bps", "quota_used_up", "quota_used_down"}
 	rollupConflict = clause.OnConflict{
 		Columns: []clause.Column{{Name: "bucket"}, {Name: "worker_id"}, {Name: "device_id"}, {Name: "user_id"}},
 		DoUpdates: clause.Assignments(map[string]any{
@@ -72,12 +71,14 @@ type RollupKey struct {
 }
 type DeviceUsage struct {
 	Delta
+	quota  Delta
 	device *storage.Device
 	seen   time.Time
 }
 type UserUsage struct {
 	Delta
-	user *storage.User
+	quota Delta
+	user  *storage.User
 }
 type Aggregate struct {
 	total    Delta
@@ -110,8 +111,6 @@ func (a *Accounting) Ingest(ctx context.Context, workerID uint, addr string, rep
 		return 0, err
 	}
 
-	a.Registry.Record(workerID, rep.Conns)
-
 	if res.crossed {
 		a.NotifyChange()
 	}
@@ -139,17 +138,17 @@ func (a *Accounting) Apply(tx *gorm.DB, workerID uint, addr string, rep *wire.Re
 
 	res := IngestResult{acked: acked}
 
+	for i := range fresh {
+		fresh[i].NodeKey, _ = common.NormalizeNodeKey(fresh[i].NodeKey)
+	}
+
 	var reset int
 
 	if len(fresh) > 0 {
-		var err error
-		if reset, err = ResetQuotas(tx, now); err != nil {
-			return IngestResult{}, err
+		var resetErr error
+		if reset, resetErr = ResetQuotas(tx, now); resetErr != nil {
+			return IngestResult{}, resetErr
 		}
-	}
-
-	for i := range fresh {
-		fresh[i].NodeKey, _ = common.NormalizeNodeKey(fresh[i].NodeKey)
 	}
 
 	byKey, owners, err := Lookup(tx, fresh)
@@ -178,8 +177,8 @@ func (a *Accounting) Apply(tx *gorm.DB, workerID uint, addr string, rep *wire.Re
 
 	devices := make([][]any, 0, len(agg.devices))
 	for id, usage := range agg.devices {
-		devices = append(devices, []any{id, usage.up, usage.down, usage.seen})
-		res.crossed = res.crossed || PushedOver(usage.device.Limits, usage.device.Usage, usage.Delta)
+		devices = append(devices, []any{id, usage.quota.up, usage.quota.down, usage.up, usage.down, usage.seen})
+		res.crossed = res.crossed || PushedOver(usage.device.Limits, usage.device.Usage, usage.quota)
 	}
 
 	applyDeltas := func(table, ddl string, width int, rows [][]any, update string) error {
@@ -206,10 +205,10 @@ func (a *Accounting) Apply(tx *gorm.DB, workerID uint, addr string, rep *wire.Re
 		return tx.Exec(update).Error
 	}
 
-	if err := applyDeltas("device_delta", "id INTEGER PRIMARY KEY, up INTEGER NOT NULL, down INTEGER NOT NULL, seen TEXT", 4, devices,
+	if err := applyDeltas("device_delta", "id INTEGER PRIMARY KEY, quota_up INTEGER NOT NULL, quota_down INTEGER NOT NULL, up INTEGER NOT NULL, down INTEGER NOT NULL, seen TEXT", 6, devices,
 		`UPDATE devices SET
-			quota_used_up = quota_used_up + d.up,
-			quota_used_down = quota_used_down + d.down,
+			quota_used_up = quota_used_up + d.quota_up,
+			quota_used_down = quota_used_down + d.quota_down,
 			total_up = total_up + d.up,
 			total_down = total_down + d.down,
 			last_seen_at = CASE WHEN last_seen_at IS NULL OR last_seen_at < d.seen THEN d.seen ELSE last_seen_at END
@@ -219,14 +218,14 @@ func (a *Accounting) Apply(tx *gorm.DB, workerID uint, addr string, rep *wire.Re
 
 	users := make([][]any, 0, len(agg.users))
 	for id, usage := range agg.users {
-		users = append(users, []any{id, usage.up, usage.down})
-		res.crossed = res.crossed || PushedOver(usage.user.Limits, usage.user.Usage, usage.Delta)
+		users = append(users, []any{id, usage.quota.up, usage.quota.down, usage.up, usage.down})
+		res.crossed = res.crossed || PushedOver(usage.user.Limits, usage.user.Usage, usage.quota)
 	}
 
-	if err := applyDeltas("user_delta", "id INTEGER PRIMARY KEY, up INTEGER NOT NULL, down INTEGER NOT NULL", 3, users,
+	if err := applyDeltas("user_delta", "id INTEGER PRIMARY KEY, quota_up INTEGER NOT NULL, quota_down INTEGER NOT NULL, up INTEGER NOT NULL, down INTEGER NOT NULL", 5, users,
 		`UPDATE users SET
-			quota_used_up = quota_used_up + d.up,
-			quota_used_down = quota_used_down + d.down,
+			quota_used_up = quota_used_up + d.quota_up,
+			quota_used_down = quota_used_down + d.quota_down,
 			total_up = total_up + d.up,
 			total_down = total_down + d.down
 		FROM user_delta d WHERE users.id = d.id`); err != nil {
@@ -344,8 +343,13 @@ func (a *Accounting) Aggregate(workerID uint, recs []wire.Record, byKey map[stri
 
 			if dev != nil {
 				usage := getOrNew(agg.devices, devID)
+
 				usage.device = dev
 				usage.Add(up, down)
+
+				if !at.Before(dev.QuotaPeriodStart) {
+					usage.quota.Add(up, down)
+				}
 
 				if at.After(usage.seen) {
 					usage.seen = at
@@ -354,8 +358,13 @@ func (a *Accounting) Aggregate(workerID uint, recs []wire.Record, byKey map[stri
 
 			if owner := owners[userID]; owner != nil {
 				usage := getOrNew(agg.users, userID)
+
 				usage.user = owner
 				usage.Add(up, down)
+
+				if !at.Before(owner.QuotaPeriodStart) {
+					usage.quota.Add(up, down)
+				}
 			}
 
 			if b, ok := BucketOf(at, now, a.HourlyRetention, time.Hour); ok {

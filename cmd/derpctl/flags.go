@@ -16,6 +16,7 @@ import (
 )
 
 func bindWorkerFlags(fs *pflag.FlagSet, c *core.WorkerConfig) {
+	fs.BoolVar(&c.AllowVerifiedUnregistered, "allow-verified-unregistered", false, "allow verified DERP nodes without registration or user quota (requires a verifier)")
 	fs.BoolVar(&c.VerifyClients, "verify-clients", false, "verify DERP node keys with local tailscaled")
 	fs.StringVar(&c.VerifyClientURL, "verify-client-url", "", "HTTP(S) DERP admission controller (errors deny access)")
 	fs.StringVar(&c.STUNListen, "stun-listen", ":3478", "STUN UDP listen address (empty disables STUN)")
@@ -26,20 +27,18 @@ func bindWorkerFlags(fs *pflag.FlagSet, c *core.WorkerConfig) {
 	fs.DurationVar(&c.ReadHeaderTimeout, "worker-read-header-timeout", core.DefaultWorkerConfig.ReadHeaderTimeout, "worker HTTP request header read timeout")
 }
 
-func bindManagerFlags(fs *pflag.FlagSet, c *core.ManagerConfig, db string) {
-	fs.StringVar(&c.Listen, "listen", core.DefaultListen, "manager listen address, host:port or unix:/path (plain HTTP, put a TLS reverse proxy in front): REST API and DERP map")
-	fs.StringVar(&c.DB, "db", db, "SQLite DSN (sqlite://path/to/file.db)")
+func bindAdminFlags(fs *pflag.FlagSet, c *core.AdminConfig) {
+	fs.StringVar(&c.Listen, "admin-listen", core.DefaultListen, "admin API listen address, host:port or unix:/path (plain HTTP, put a TLS reverse proxy in front): REST API and DERP map")
+	fs.StringVar(&c.DB, "db", "", "SQLite DSN (sqlite://path/to/file.db)")
 	fs.StringVar(&c.AdminToken, "admin-token", "", "admin API token (generated and stored on first start when empty)")
-	fs.DurationVar(&c.ReadHeaderTimeout, "manager-read-header-timeout", core.DefaultReadHeaderTimeout, "maximum time to read manager HTTP request headers")
-	fs.DurationVar(&c.ShutdownTimeout, "manager-shutdown-timeout", core.DefaultShutdownTimeout, "maximum time for graceful manager HTTP shutdown")
+	fs.DurationVar(&c.ReadHeaderTimeout, "admin-read-header-timeout", core.DefaultReadHeaderTimeout, "maximum time to read admin API HTTP request headers")
+	fs.DurationVar(&c.ShutdownTimeout, "admin-shutdown-timeout", core.DefaultShutdownTimeout, "maximum time for graceful admin API HTTP shutdown")
 	fs.DurationVar(&c.HourlyRetention, "retention-hourly", control.DefaultConfig.HourlyRetention, "keep hourly traffic buckets this long")
 	fs.DurationVar(&c.DailyRetention, "retention-daily", control.DefaultConfig.DailyRetention, "keep daily traffic buckets this long")
 	fs.DurationVar(&c.SessionRetention, "retention-sessions", control.DefaultConfig.SessionRetention, "keep closed connection sessions this long")
 	fs.DurationVar(&c.ScheduleInterval, "schedule-interval", control.DefaultConfig.ScheduleInterval, "interval between quota resets and retention cleanup checks")
 	fs.DurationVar(&c.PolicyInterval, "policy-interval", control.DefaultConfig.PolicyInterval, "interval between periodic policy recomputations")
 	fs.DurationVar(&c.PolicyDebounce, "policy-debounce", control.DefaultConfig.PolicyDebounce, "delay to coalesce policy changes before recomputing")
-	fs.DurationVar(&c.Sync.PullInterval, "control-pull-interval", core.DefaultControlConfig.PullInterval, "interval between control polls of each worker when nothing changed")
-	fs.DurationVar(&c.Sync.RequestTimeout, "control-request-timeout", core.DefaultControlConfig.RequestTimeout, "maximum time for each control request to a worker")
 }
 
 type field struct {

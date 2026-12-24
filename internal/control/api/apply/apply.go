@@ -4,14 +4,12 @@ import (
 	"cmp"
 	"fmt"
 	"net/netip"
-	"net/url"
 	"strings"
 	"time"
 
 	"github.com/Sn0wo2/derpctl/internal/common"
 	"github.com/Sn0wo2/derpctl/internal/control/api/httpx"
 	"github.com/Sn0wo2/derpctl/internal/storage"
-	"github.com/Sn0wo2/derpctl/internal/transport"
 	"github.com/Sn0wo2/derpctl/internal/wire"
 	"github.com/labstack/echo/v5"
 	"gorm.io/gorm"
@@ -23,7 +21,7 @@ const minRegionID = 900
 var (
 	LimitColumns  = []string{"quota_bytes", "quota_mode", "quota_reset", "quota_reset_day", "rate_up_bps", "rate_down_bps"}
 	WorkerColumns = []string{
-		"name", "enabled", "api_url", "api_token", "region_id", "region_code", "region_name", "host_name", "ipv4", "ipv6",
+		"name", "enabled", "region_id", "region_code", "region_name", "host_name", "ipv4", "ipv6",
 		"stun_port", "derp_port", "stun_only", "can_port_80", "cert_name", "insecure_for_tests",
 	}
 )
@@ -176,8 +174,6 @@ func Group(in *wire.GroupInput, tx *gorm.DB, g *storage.Group) error {
 func Worker(in *wire.WorkerInput, tx *gorm.DB, w *storage.Worker) error {
 	w.Name = *cmp.Or(in.Name, &w.Name)
 	w.Enabled = *cmp.Or(in.Enabled, &w.Enabled)
-	w.APIURL = *cmp.Or(in.APIURL, &w.APIURL)
-	w.APIToken = *cmp.Or(in.APIToken, &w.APIToken)
 	w.RegionID = *cmp.Or(in.RegionID, &w.RegionID)
 	w.RegionCode = *cmp.Or(in.RegionCode, &w.RegionCode)
 	w.RegionName = *cmp.Or(in.RegionName, &w.RegionName)
@@ -205,7 +201,7 @@ func PrepareWorker(tx *gorm.DB, w *storage.Worker) error {
 		return err == nil && wantVersion(addr)
 	}
 
-	for _, field := range []*string{&w.Name, &w.HostName, &w.IPv4, &w.IPv6, &w.RegionCode, &w.RegionName, &w.CertName, &w.APIURL, &w.APIToken} {
+	for _, field := range []*string{&w.Name, &w.HostName, &w.IPv4, &w.IPv6, &w.RegionCode, &w.RegionName, &w.CertName} {
 		*field = strings.TrimSpace(*field)
 	}
 
@@ -226,9 +222,6 @@ func PrepareWorker(tx *gorm.DB, w *storage.Worker) error {
 	}
 
 	_, ipErr := netip.ParseAddr(w.HostName)
-	apiURL, urlErr := url.Parse(w.APIURL)
-
-	validHTTP := urlErr == nil && apiURL.Host != "" && (apiURL.Scheme == "http" || apiURL.Scheme == "https")
 	switch {
 	case w.Name == "":
 		return httpx.Invalid("name is required")
@@ -244,8 +237,6 @@ func PrepareWorker(tx *gorm.DB, w *storage.Worker) error {
 		return httpx.Invalid("stun_port must be -1 (disabled), 0 (default 3478) or a port number")
 	case w.DERPPort < 0 || w.DERPPort > 65535:
 		return httpx.Invalid("derp_port must be 0 (default 443) or a port number")
-	case w.APIURL != "" && transport.UnixPath(w.APIURL) == "" && !validHTTP:
-		return httpx.Invalid("api_url must be an http(s) URL or unix:/path")
 	}
 
 	w.RegionCode = cmp.Or(w.RegionCode, fmt.Sprintf("derpctl-%d", w.RegionID))
@@ -288,17 +279,10 @@ func Act[T any](db *gorm.DB, c *echo.Context, action string) error {
 		case "kick":
 			return update(tx, map[string]any{"kick_seq": gorm.Expr("kick_seq + 1")})
 		case "reset-quota":
-			var l storage.Limits
-			if err := tx.Model(new(T)).Select("quota_reset", "quota_reset_day").Where("id = ?", id).Take(&l).Error; err != nil {
-				return err
-			}
-
-			now := time.Now().UTC()
-
 			return update(tx, map[string]any{
 				"quota_used_up":      0,
 				"quota_used_down":    0,
-				"quota_period_start": cmp.Or(storage.PeriodStart(l.QuotaReset, l.QuotaResetDay, now), now),
+				"quota_period_start": time.Now().UTC(),
 			})
 		}
 

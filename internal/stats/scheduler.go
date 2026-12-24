@@ -2,7 +2,6 @@ package stats
 
 import (
 	"context"
-	"maps"
 	"time"
 
 	"github.com/Sn0wo2/caelum"
@@ -13,7 +12,6 @@ import (
 type Scheduler struct {
 	DB      *gorm.DB
 	Config  ScheduleConfig
-	Live    *LiveRegistry
 	Changed func()
 }
 
@@ -43,10 +41,6 @@ func (s *Scheduler) ScheduleLoop(ctx context.Context) error {
 func (s *Scheduler) Schedule(ctx context.Context) {
 	db := s.DB.WithContext(ctx)
 	now := time.Now().UTC()
-
-	s.Live.mu.Lock()
-	maps.DeleteFunc(s.Live.live, func(_ uint, set LiveSet) bool { return now.Sub(set.at) >= storage.WorkerOnlineWindow })
-	s.Live.mu.Unlock()
 
 	reset, err := ResetQuotas(db, now)
 	if reset > 0 {

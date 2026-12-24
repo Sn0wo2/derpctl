@@ -80,10 +80,10 @@ type DeviceView struct {
 	Allowed       bool       `json:"allowed"`
 }
 type WorkerView struct {
-	ID               uint       `json:"id"`
-	Name             string     `json:"name"`
-	Enabled          bool       `json:"enabled"`
-	APIURL           string     `json:"api_url,omitempty"`
+	ID      uint   `json:"id"`
+	Name    string `json:"name"`
+	Enabled bool   `json:"enabled"`
+
 	RegionID         int        `json:"region_id"`
 	RegionCode       string     `json:"region_code"`
 	RegionName       string     `json:"region_name"`
@@ -107,7 +107,6 @@ type WorkerView struct {
 	UpdatedAt        time.Time  `json:"updated_at"`
 	Online           bool       `json:"online"`
 	Connections      int        `json:"connections"`
-	HasAPIToken      bool       `json:"has_api_token"`
 }
 type GroupView struct {
 	ID        uint      `json:"id"`
@@ -213,10 +212,9 @@ type DeviceInput struct {
 	LimitsInput
 }
 type WorkerInput struct {
-	Name             *string `json:"name"`
-	Enabled          *bool   `json:"enabled"`
-	APIURL           *string `json:"api_url"`
-	APIToken         *string `json:"api_token"`
+	Name    *string `json:"name"`
+	Enabled *bool   `json:"enabled"`
+
 	RegionID         *int    `json:"region_id"`
 	RegionCode       *string `json:"region_code"`
 	RegionName       *string `json:"region_name"`

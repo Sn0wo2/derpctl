@@ -31,7 +31,12 @@ func New(app *nodus.Context, ledger *stats.Ledger, r *router.Router) *Dispatcher
 
 func (d *Dispatcher) Blocked() bool { return d.ledgerBlocked.Load() }
 
-func (d *Dispatcher) Pending() int { return len(d.pending) }
+func (d *Dispatcher) Pending() int {
+	d.flushMu.Lock()
+	defer d.flushMu.Unlock()
+
+	return len(d.pending)
+}
 
 func (d *Dispatcher) SnapshotConns() map[string]*transport.Session {
 	d.mu.Lock()
@@ -53,11 +58,18 @@ func (d *Dispatcher) Admit(c *transport.Session, nodeKey string) bool {
 	return d.router.Authorize(c, nodeKey, time.Now())
 }
 
+func (d *Dispatcher) UpdatePolicy(p wire.Policy) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	d.router.Update(p, d.conns, d.Kick)
+}
+
 func (d *Dispatcher) Register(c *transport.Session) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if d.ledgerBlocked.Load() || !d.app.Begin() {
+	if d.ledgerBlocked.Load() || d.conns[c.ID] != nil || !d.app.Begin() {
 		return false
 	}
 
@@ -94,67 +106,45 @@ func (d *Dispatcher) Sweep(now time.Time) {
 	}
 }
 
-func (d *Dispatcher) AppendPending() {
-	if len(d.pending) == 0 {
-		return
-	}
-
-	if err := d.ledger.Append(d.pending); err != nil {
-		d.ledgerBlocked.Store(true)
-		_ = caelum.Error("ledger append failed", caelum.Int("pending", len(d.pending)), caelum.Err(err))
-
-		return
-	}
-
-	d.pending = nil
-	d.ledgerBlocked.Store(false)
-}
-
 func (d *Dispatcher) Flush() {
 	d.flushMu.Lock()
 	defer d.flushMu.Unlock()
 
-	d.AppendPending()
+	d.appendPendingLocked()
 
-	var (
-		recs   []wire.Record
-		owners []*transport.Session
-	)
+	if len(d.pending) != 0 {
+		return
+	}
 
 	d.mu.Lock()
 
 	at := time.Now().UTC()
 	for _, c := range d.conns {
 		if rec, ok := c.Take(at); ok {
-			recs = append(recs, rec)
-			owners = append(owners, c)
+			d.pending = append(d.pending, rec)
 		}
 	}
 	d.mu.Unlock()
 
-	if err := d.ledger.Append(recs); err != nil {
-		_ = caelum.Error("ledger append failed", caelum.Err(err))
-
-		d.mu.Lock()
-		defer d.mu.Unlock()
-
-		for i, c := range owners {
-			c.FlushedUp -= recs[i].Up
-			c.FlushedDown -= recs[i].Down
-		}
-	}
+	d.appendPendingLocked()
 }
 
 func (d *Dispatcher) Finish(sessions ...*transport.Session) {
-	defer d.app.End()
-
 	d.flushMu.Lock()
 	defer d.flushMu.Unlock()
 
 	at := time.Now().UTC()
 
 	d.mu.Lock()
+	ended := false
+
 	for _, c := range sessions {
+		if d.conns[c.ID] != c {
+			continue
+		}
+
+		ended = true
+
 		delete(d.conns, c.ID)
 
 		if c.Key == "" {
@@ -176,5 +166,26 @@ func (d *Dispatcher) Finish(sessions ...*transport.Session) {
 		})
 	}
 	d.mu.Unlock()
-	d.AppendPending()
+
+	d.appendPendingLocked()
+
+	if ended {
+		d.app.End()
+	}
+}
+
+func (d *Dispatcher) appendPendingLocked() {
+	if len(d.pending) == 0 {
+		return
+	}
+
+	if err := d.ledger.Append(d.pending); err != nil {
+		d.ledgerBlocked.Store(true)
+		_ = caelum.Error("ledger append failed", caelum.Int("pending", len(d.pending)), caelum.Err(err))
+
+		return
+	}
+
+	d.pending = nil
+	d.ledgerBlocked.Store(false)
 }

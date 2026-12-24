@@ -119,7 +119,7 @@ func (s *Server) Serve(ctx context.Context, nc net.Conn, hijacked *bufio.Reader,
 	}
 
 	c.Stop = func() { _ = c.Close() }
-	ctx = context.WithValue(ctx, transport.ConnKey{}, transport.Admission{URL: s.VerifyClientURL, Admit: func(node string) bool {
+	ctx = context.WithValue(ctx, transport.ConnKey{}, transport.Admission{Client: s.verifier, URL: s.VerifyClientURL, Admit: func(node string) bool {
 		return s.Dispatcher.Admit(c.Session, node)
 	}})
 

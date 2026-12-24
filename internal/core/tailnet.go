@@ -18,16 +18,16 @@ import (
 	"tailscale.com/client/tailscale/v2"
 )
 
-func (m *Manager) SyncTailnets(app *nodus.Context) error {
+func (w *Worker) SyncTailnets(app *nodus.Context) error {
 	var owners []uint
 
-	for _, rc := range m.cfg.Relays {
+	for _, rc := range w.Relays {
 		if rc.ClientSecret != "" {
 			owners = append(owners, rc.UserID)
 		}
 	}
 
-	stale := m.db.Model(&storage.Device{}).Where("o_auth_node <> '' AND active = ?", true)
+	stale := w.db.Model(&storage.Device{}).Where("o_auth_node <> '' AND active = ?", true)
 	if len(owners) > 0 {
 		stale = stale.Where("user_id IS NULL OR user_id NOT IN ?", owners)
 	}
@@ -36,12 +36,12 @@ func (m *Manager) SyncTailnets(app *nodus.Context) error {
 		return err
 	}
 
-	for _, rc := range m.cfg.Relays {
+	for _, rc := range w.Relays {
 		if rc.ClientSecret == "" {
 			continue
 		}
 
-		if err := m.db.Select("id").First(&storage.User{}, rc.UserID).Error; err != nil {
+		if err := w.db.Select("id").First(&storage.User{}, rc.UserID).Error; err != nil {
 			return fmt.Errorf("relay %q user %d: %w", rc.Name, rc.UserID, err)
 		}
 
@@ -75,7 +75,7 @@ func (m *Manager) SyncTailnets(app *nodus.Context) error {
 			defer tick.Stop()
 
 			for {
-				if err := m.SyncDevices(ctx, api, rc.UserID); err != nil && ctx.Err() == nil {
+				if err := w.SyncDevices(ctx, api, rc.UserID); err != nil && ctx.Err() == nil {
 					_ = caelum.Error("tailnet sync", caelum.String("relay", rc.Name), caelum.Err(err))
 				}
 
@@ -93,7 +93,7 @@ func (m *Manager) SyncTailnets(app *nodus.Context) error {
 	return nil
 }
 
-func (m *Manager) SyncDevices(ctx context.Context, client *tailscale.Client, userID uint) error {
+func (w *Worker) SyncDevices(ctx context.Context, client *tailscale.Client, userID uint) error {
 	devices, err := client.Devices().List(ctx, tailscale.WithFields(tailscale.IncludeFieldsAll))
 	if err != nil {
 		return errors.New("tailscale OAuth or device request failed")
@@ -141,7 +141,7 @@ func (m *Manager) SyncDevices(ctx context.Context, client *tailscale.Client, use
 		next[n.NodeID] = storage.Device{UserID: &userID, Name: n.Hostname, NodeKey: k, OAuthNode: n.NodeID, OAuthUntil: &until, Source: "tailscale", Active: true, Limits: storage.Limits{}.WithDefaults()}
 	}
 
-	err = m.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = w.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Select("id").First(&storage.User{}, userID).Error; err != nil {
 			return err
 		}
@@ -183,7 +183,7 @@ func (m *Manager) SyncDevices(ctx context.Context, client *tailscale.Client, use
 		return nil
 	})
 	if err == nil {
-		m.engine.Changed()
+		w.engine.Changed()
 	}
 
 	return err

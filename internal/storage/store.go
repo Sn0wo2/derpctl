@@ -86,11 +86,10 @@ type GroupWorker struct {
 	WorkerID uint `gorm:"primaryKey;index"                         json:"worker_id"`
 }
 type Worker struct {
-	ID               uint       `gorm:"primaryKey"                    json:"id"`
-	Name             string     `gorm:"size:128;uniqueIndex;not null" json:"name"`
-	Enabled          bool       `json:"enabled"`
-	APIURL           string     `json:"api_url,omitempty"`
-	APIToken         string     `json:"-"`
+	ID      uint   `gorm:"primaryKey"                    json:"id"`
+	Name    string `gorm:"size:128;uniqueIndex;not null" json:"name"`
+	Enabled bool   `json:"enabled"`
+
 	RegionID         int        `json:"region_id"`
 	RegionCode       string     `json:"region_code"`
 	RegionName       string     `json:"region_name"`
@@ -152,7 +151,7 @@ type IngestCursor struct {
 }
 
 func Migrate(db *gorm.DB) error {
-	for _, column := range []string{"token_hash", "relay_enabled", "relay_port", "relay_control_url", "relay_hostname", "relay_tags", "relay_static"} {
+	for _, column := range []string{"api_url", "api_token", "token_hash", "relay_enabled", "relay_port", "relay_control_url", "relay_hostname", "relay_tags", "relay_static"} {
 		if db.Migrator().HasColumn(&Worker{}, column) {
 			if err := db.Migrator().DropColumn(&Worker{}, column); err != nil {
 				return err

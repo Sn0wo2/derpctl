@@ -5,10 +5,7 @@ import (
 )
 
 const (
-	MaxRecords        = 2000
-	PathWorkerPolicy  = "/worker/v1/policy"
-	PathWorkerRecords = "/worker/v1/records"
-	PathWorkerAck     = "/worker/v1/ack"
+	MaxRecords = 2000
 
 	KindTraffic = "traffic"
 	KindSession = "session"
@@ -36,12 +33,9 @@ type DevicePolicy struct {
 }
 
 type WorkerInfo struct {
-	VerifyClients   bool      `json:"verify_clients,omitempty"`
-	Version         string    `json:"version"`
-	PublicKey       string    `json:"public_key"`
-	BootID          string    `json:"boot_id"`
-	StartedAt       time.Time `json:"started_at"`
-	AppliedRevision int64     `json:"applied_revision"`
+	Version         string `json:"version"`
+	PublicKey       string `json:"public_key"`
+	AppliedRevision int64  `json:"applied_revision"`
 }
 
 type Record struct {
@@ -72,11 +66,6 @@ type RecordsResponse struct {
 	StreamID string     `json:"stream_id"`
 	Info     WorkerInfo `json:"info"`
 	Records  []Record   `json:"records"`
-	Conns    []Conn     `json:"conns"`
-}
-
-type AckRequest struct {
-	Seq int64 `json:"seq"`
 }
 
 type LiveConn struct {

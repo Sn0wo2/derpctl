@@ -17,6 +17,7 @@ import (
 )
 
 type Config struct {
+	LocalID    uint
 	DB         *gorm.DB
 	Source     view.Source
 	AdminToken string
@@ -39,7 +40,7 @@ func New(cfg Config) *echo.Echo {
 	devices.Register(v1, views)
 	groups.Register(v1, views)
 	users.Register(v1, views)
-	workers.Register(v1, views)
+	workers.Register(v1, views, cfg.LocalID)
 	stats.Register(v1, views, cfg.Version)
 	settings.Register(v1, e, cfg.DB, cfg.AdminToken)
 

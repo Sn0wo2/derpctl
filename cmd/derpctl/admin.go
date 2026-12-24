@@ -23,18 +23,14 @@ import (
 	"github.com/spf13/cobra"
 )
 
-type Client struct {
-	Server string `env:"MANAGER"`
-	Token  string `env:"ADMIN_TOKEN"`
-	Output string `env:"OUTPUT"`
-}
+type Client struct{ Server, Token, Output string }
 
 type Resource struct {
-	use, short, path           string
-	aliases, columns, required []string
-	actions                    []string
-	fields                     []field
-	extra                      []*cobra.Command
+	use, short, path  string
+	columns, required []string
+	actions           []string
+	fields            []field
+	extra             []*cobra.Command
 }
 
 func (c *Client) Do(cmd *cobra.Command, method, path string, query url.Values, body any) ([]byte, error) {
@@ -219,7 +215,7 @@ func (c *Client) Simple(use, short, path, pick string, columns []string, queries
 }
 
 func (res Resource) Command(c *Client) *cobra.Command {
-	cmd := &cobra.Command{Use: res.use, Short: res.short, Aliases: res.aliases}
+	cmd := &cobra.Command{Use: res.use, Short: res.short}
 
 	create := &cobra.Command{
 		Use: "create", Short: "Create a new one", Args: cobra.NoArgs,
@@ -323,9 +319,7 @@ func NewAdminCmds(c *Client) []*cobra.Command {
 
 	workerFields := []field{
 		{Flag: "name", Key: "name", Kind: "string", Usage: "unique worker name"},
-		{Flag: "enabled", Key: "enabled", Kind: "bool", Usage: "include the worker in the DERP map and let control manage it"},
-		{Flag: "api-url", Key: "api_url", Kind: "string", Usage: "worker REST API base URL control connects to, http(s)://host:port or unix:/path (empty = not controlled)"},
-		{Flag: "api-token", Key: "api_token", Kind: "string", Usage: "bearer token matching the worker's --api-token"},
+		{Flag: "enabled", Key: "enabled", Kind: "bool", Usage: "include the worker in the DERP map"},
 		{Flag: "region-id", Key: "region_id", Kind: "int", Usage: "DERP region ID (>= 900)"},
 		{Flag: "region-code", Key: "region_code", Kind: "string", Usage: "short region code"},
 		{Flag: "region-name", Key: "region_name", Kind: "string", Usage: "human readable region name"},
@@ -410,7 +404,7 @@ func NewAdminCmds(c *Client) []*cobra.Command {
 
 	resources := []Resource{
 		{
-			use: "workers", short: "Manage DERP workers (one region each)", path: "/v1/workers",
+			use: "workers", short: "Manage DERP map entries", path: "/v1/workers",
 			columns:  []string{"id", "name", "enabled", "online", "region_id", "region_code", "hostname", "derp_port", "stun_port", "connections", "total_up", "total_down", "last_seen_at"},
 			required: []string{"name", "region-id", "hostname"},
 			fields:   workerFields,
@@ -435,7 +429,6 @@ func NewAdminCmds(c *Client) []*cobra.Command {
 		},
 		{
 			use: "devices", short: "Manage devices (node public keys)", path: "/v1/devices",
-			aliases:  []string{"nodes"},
 			columns:  deviceColumns,
 			required: []string{"node-key"},
 			actions:  accountActions,
@@ -444,7 +437,7 @@ func NewAdminCmds(c *Client) []*cobra.Command {
 		},
 	}
 
-	settings := &cobra.Command{Use: "settings", Short: "Show or change manager settings"}
+	settings := &cobra.Command{Use: "settings", Short: "Show or change worker settings"}
 
 	settingsGet := &cobra.Command{
 		Use: "get", Short: "Show settings", Args: cobra.NoArgs,
@@ -504,13 +497,6 @@ func NewAdminCmds(c *Client) []*cobra.Command {
 
 	for _, res := range resources {
 		cmds = append(cmds, res.Command(c))
-	}
-
-	for _, cmd := range cmds {
-		fs := cmd.PersistentFlags()
-		fs.StringVar(&c.Server, "manager", c.Server, "manager URL, or unix:/path to its socket")
-		fs.StringVar(&c.Token, "admin-token", c.Token, "manager admin token")
-		fs.StringVarP(&c.Output, "output", "o", c.Output, "output format: table or json")
 	}
 
 	return cmds

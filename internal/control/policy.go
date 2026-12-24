@@ -8,25 +8,23 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
-	"strconv"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/Sn0wo2/caelum"
+	"github.com/Sn0wo2/derpctl/internal/dispatch"
 	"github.com/Sn0wo2/derpctl/internal/storage"
 	"github.com/Sn0wo2/derpctl/internal/wire"
-	"github.com/samber/lo"
 	"gorm.io/gorm"
-	"tailscale.com/util/set"
 )
 
 type PolicyEngine struct {
-	db        *gorm.DB
-	cfg       Config
-	dirty     chan struct{}
-	computeMu sync.Mutex
-	pub       atomic.Pointer[Published]
+	db       *gorm.DB
+	cfg      Config
+	dirty    chan struct{}
+	workerID uint
+	dispatch *dispatch.Dispatcher
+	hash     [sha256.Size]byte
+	revision int64
 }
 
 func (p *PolicyEngine) Changed() {
@@ -34,26 +32,6 @@ func (p *PolicyEngine) Changed() {
 	case p.dirty <- struct{}{}:
 	default:
 	}
-}
-
-type Published struct {
-	verification map[uint]*wire.Verification
-	revision     int64
-	devices      map[uint][]wire.DevicePolicy
-	hash         [sha256.Size]byte
-	changed      chan struct{}
-}
-type State struct {
-	denied     []string
-	workers    []storage.Worker
-	candidates []Candidate
-	grants     []storage.GroupWorker
-	hash       [sha256.Size]byte
-}
-type Candidate struct {
-	wire.DevicePolicy
-	GroupID uint `json:"group_id"`
-	InGroup bool `json:"in_group"`
 }
 
 var (
@@ -69,176 +47,24 @@ var (
 	}
 )
 
-func (p *PolicyEngine) Policy(ctx context.Context, workerID uint) (wire.Policy, <-chan struct{}, error) {
-	pub, err := p.Current(ctx)
-	if err != nil {
-		return wire.Policy{}, nil, err
-	}
-
-	return wire.Policy{Verification: pub.verification[workerID], Revision: pub.revision, Devices: pub.devices[workerID]}, pub.changed, nil
-}
-
-func (p *PolicyEngine) Published(ctx context.Context) (<-chan struct{}, error) {
-	pub, err := p.Current(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	return pub.changed, nil
-}
-
-func (p *PolicyEngine) Current(ctx context.Context) (*Published, error) {
-	if pub := p.pub.Load(); pub != nil {
-		return pub, nil
-	}
-
-	if err := p.Recompute(ctx); err != nil {
-		return nil, err
-	}
-
-	return p.pub.Load(), nil
-}
-
-func (s *State) Digest() [sha256.Size]byte {
-	workers := lo.Map(s.workers, func(w storage.Worker, _ int) uint { return w.ID })
-
-	slices.Sort(workers)
-
-	grants := slices.Clone(s.grants)
-	slices.SortFunc(grants, func(a, b storage.GroupWorker) int {
-		return cmp.Or(cmp.Compare(a.WorkerID, b.WorkerID), cmp.Compare(a.GroupID, b.GroupID))
-	})
-
-	digest := sha256.New()
-	enc := json.NewEncoder(digest)
-	_ = errors.Join(enc.Encode(workers), enc.Encode(s.candidates), enc.Encode(grants), enc.Encode(s.denied))
-
-	var sum [sha256.Size]byte
-	copy(sum[:], digest.Sum(nil))
-
-	return sum
-}
-
-func (s *State) Build() map[uint][]wire.DevicePolicy {
-	granted := make(map[uint]set.Set[uint], len(s.workers))
-	for _, g := range s.grants {
-		if granted[g.WorkerID] == nil {
-			granted[g.WorkerID] = make(set.Set[uint])
-		}
-
-		granted[g.WorkerID].Add(g.GroupID)
-	}
-
-	devices := make(map[uint][]wire.DevicePolicy, len(s.workers))
-
-	var shared []wire.DevicePolicy
-
-	for i := range s.workers {
-		w := &s.workers[i]
-		groups := granted[w.ID]
-
-		var allowed []wire.DevicePolicy
-
-		if len(groups) == 0 {
-			if shared == nil {
-				shared = lo.Map(s.candidates, func(c Candidate, _ int) wire.DevicePolicy { return c.DevicePolicy })
-			}
-
-			allowed = shared
-		} else {
-			allowed = lo.FilterMap(s.candidates, func(c Candidate, _ int) (wire.DevicePolicy, bool) {
-				return c.DevicePolicy, c.InGroup && groups.Contains(c.GroupID)
-			})
-		}
-
-		devices[w.ID] = allowed
-	}
-
-	return devices
-}
-
 func (p *PolicyEngine) Recompute(ctx context.Context) error {
-	p.computeMu.Lock()
-	defer p.computeMu.Unlock()
-
-	st, err := p.Load(ctx)
-	if err != nil {
-		return err
-	}
-
-	st.hash = st.Digest()
-
-	prev := p.pub.Load()
-	if prev != nil && prev.hash == st.hash {
-		return nil
-	}
-
-	db := p.db.WithContext(ctx)
-
-	var floor int64
-	if prev != nil {
-		floor = prev.revision
-	} else {
-		v, err := storage.GetSetting(db, "policy_revision")
-		if err != nil {
-			return err
-		}
-
-		floor, _ = strconv.ParseInt(v, 10, 64)
-	}
-
-	rev := max(time.Now().UnixMilli(), floor+1)
-	if err := storage.SetSetting(db, "policy_revision", strconv.FormatInt(rev, 10)); err != nil {
-		return err
-	}
-
-	devices := st.Build()
-
-	v := &wire.Verification{Denied: make(map[string]bool, len(st.denied))}
-	for _, k := range st.denied {
-		v.Denied[k] = true
-	}
-
-	verification := make(map[uint]*wire.Verification, len(devices))
-	for id := range devices {
-		verification[id] = v
-	}
-
-	for _, grant := range st.grants {
-		delete(verification, grant.WorkerID)
-	}
-
-	p.pub.Store(&Published{verification: verification, revision: rev, devices: devices, hash: st.hash, changed: make(chan struct{})})
-
-	if prev != nil {
-		close(prev.changed)
-	}
-
-	_ = caelum.Info("policy published", caelum.Int64("revision", rev), caelum.Int("workers", len(devices)))
-
-	return nil
-}
-
-func (p *PolicyEngine) Load(ctx context.Context) (*State, error) {
 	db := p.db.WithContext(ctx)
 
 	var (
-		workers []storage.Worker
+		groups  []uint
 		devices []storage.Device
 		users   []storage.User
-		grants  []storage.GroupWorker
 	)
 
 	err := db.Transaction(func(tx *gorm.DB) error {
 		return errors.Join(
-			tx.Find(&workers).Error,
+			tx.Model(&storage.GroupWorker{}).Where("worker_id = ?", p.workerID).Pluck("group_id", &groups).Error,
 			tx.Select(policyDeviceColumns).Find(&devices).Error,
 			tx.Select(policyUserColumns).Find(&users).Error,
-			tx.Find(&grants).Error,
 		)
 	})
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	owners := make(map[uint]*storage.User, len(users))
@@ -248,9 +74,17 @@ func (p *PolicyEngine) Load(ctx context.Context) (*State, error) {
 
 	now := time.Now()
 
-	var denied []string
+	policy := wire.Policy{Devices: make([]wire.DevicePolicy, 0, len(devices))}
 
-	candidates := make([]Candidate, 0, len(devices))
+	allowed := make(map[uint]bool, len(groups))
+	for _, id := range groups {
+		allowed[id] = true
+	}
+
+	if len(allowed) == 0 {
+		policy.Verification = &wire.Verification{Denied: map[string]bool{}}
+	}
+
 	for i := range devices {
 		d := &devices[i]
 
@@ -259,9 +93,15 @@ func (p *PolicyEngine) Load(ctx context.Context) (*State, error) {
 			owner = owners[*d.UserID]
 		}
 
+		if len(allowed) > 0 && (owner == nil || owner.GroupID == nil || !allowed[*owner.GroupID]) {
+			continue
+		}
+
 		if !d.Allowed(owner, now) {
-			sum := sha256.Sum256([]byte(d.NodeKey))
-			denied = append(denied, hex.EncodeToString(sum[:]))
+			if policy.Verification != nil {
+				sum := sha256.Sum256([]byte(d.NodeKey))
+				policy.Verification.Denied[hex.EncodeToString(sum[:])] = true
+			}
 
 			continue
 		}
@@ -285,37 +125,38 @@ func (p *PolicyEngine) Load(ctx context.Context) (*State, error) {
 			NodeKey: d.NodeKey, DeviceID: d.ID, KickSeq: kick, RateUpBps: max(up, 0), RateDownBps: max(down, 0),
 		}
 
-		c := Candidate{DevicePolicy: entry}
 		if owner != nil {
-			c.UserID = owner.ID
-			if owner.GroupID != nil {
-				c.GroupID, c.InGroup = *owner.GroupID, true
-			}
+			entry.UserID = owner.ID
 		}
 
 		if until := d.ValidUntil(owner); until != nil {
-			c.ValidUntil = new(until.UTC())
+			entry.ValidUntil = new(until.UTC())
 		}
 
-		candidates = append(candidates, c)
+		policy.Devices = append(policy.Devices, entry)
 	}
 
-	slices.SortFunc(candidates, func(a, b Candidate) int { return cmp.Compare(a.NodeKey, b.NodeKey) })
+	slices.SortFunc(policy.Devices, func(a, b wire.DevicePolicy) int { return cmp.Compare(a.NodeKey, b.NodeKey) })
 
-	slices.Sort(denied)
-
-	return &State{denied: denied, workers: workers, candidates: candidates, grants: grants}, nil
-}
-
-func (p *PolicyEngine) Refresh(ctx context.Context) {
-	if err := p.Recompute(ctx); err != nil && ctx.Err() == nil {
-		_ = caelum.Error("recompute policy", caelum.Err(err))
+	data, err := json.Marshal(policy)
+	if err != nil {
+		return err
 	}
+
+	hash := sha256.Sum256(data)
+	if hash == p.hash {
+		return nil
+	}
+
+	policy.Revision = max(time.Now().UnixMilli(), p.revision+1)
+	p.dispatch.UpdatePolicy(policy)
+	p.hash, p.revision = hash, policy.Revision
+	_ = caelum.Info("local policy applied", caelum.Int64("revision", policy.Revision))
+
+	return nil
 }
 
 func (p *PolicyEngine) PolicyLoop(ctx context.Context) error {
-	p.Refresh(ctx)
-
 	tick := time.NewTicker(p.cfg.PolicyInterval)
 	defer tick.Stop()
 
@@ -329,12 +170,15 @@ func (p *PolicyEngine) PolicyLoop(ctx context.Context) error {
 			if debounce == nil {
 				debounce = time.After(p.cfg.PolicyDebounce)
 			}
+
+			continue
 		case <-debounce:
 			debounce = nil
-
-			p.Refresh(ctx)
 		case <-tick.C:
-			p.Refresh(ctx)
+		}
+
+		if err := p.Recompute(ctx); err != nil && ctx.Err() == nil {
+			_ = caelum.Error("recompute policy", caelum.Err(err))
 		}
 	}
 }

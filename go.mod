@@ -3,9 +3,7 @@ module github.com/Sn0wo2/derpctl
 go 1.27.4
 
 require (
-	github.com/Sn0wo2/agnosco v0.0.0-20261029174345-4ee8f8708614
 	github.com/Sn0wo2/caelum v0.7.0
-	github.com/Sn0wo2/ordo v0.1.0
 	github.com/Sn0wo2/udprelay v0.0.0
 	github.com/cenkalti/backoff/v5 v5.0.3
 	github.com/coder/websocket v1.8.17
