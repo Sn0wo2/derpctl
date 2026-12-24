@@ -30,6 +30,10 @@ var installAdmit = sync.OnceValue(func() error {
 func InstallAdmitTransport() error { return installAdmit() }
 
 type (
+	Admission struct {
+		URL   string
+		Admit func(string) bool
+	}
 	Admitter struct{}
 	ConnKey  struct{}
 )
@@ -37,7 +41,7 @@ type (
 func (Admitter) RoundTrip(req *http.Request) (*http.Response, error) {
 	defer func() { _ = req.Body.Close() }()
 
-	admit, ok := req.Context().Value(ConnKey{}).(func(string) bool)
+	admit, ok := req.Context().Value(ConnKey{}).(Admission)
 	if !ok {
 		return nil, errors.New("admission request without connection")
 	}
@@ -47,7 +51,31 @@ func (Admitter) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 
-	body, err := json.Marshal(tailcfg.DERPAdmitClientResponse{Allow: admit(in.NodePublic.String())})
+	if admit.URL != "" {
+		payload, err := json.Marshal(in)
+		if err != nil {
+			return nil, err
+		}
+		check, err := http.NewRequestWithContext(req.Context(), http.MethodPost, admit.URL, bytes.NewReader(payload))
+		if err != nil {
+			return nil, err
+		}
+		check.Header.Set("Content-Type", "application/json")
+		res, err := http.DefaultTransport.RoundTrip(check)
+		if err != nil {
+			return nil, err
+		}
+		defer res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			return nil, errors.New("admission controller returned non-200 status")
+		}
+		raw, err := io.ReadAll(io.LimitReader(res.Body, 4097))
+		var decision tailcfg.DERPAdmitClientResponse
+		if err != nil || len(raw) > 4096 || json.Unmarshal(raw, &decision) != nil || !decision.Allow {
+			return nil, errors.New("admission controller denied access")
+		}
+	}
+	body, err := json.Marshal(tailcfg.DERPAdmitClientResponse{Allow: admit.Admit(in.NodePublic.String())})
 	if err != nil {
 		return nil, err
 	}

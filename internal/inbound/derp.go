@@ -109,6 +109,7 @@ func (s *Server) Serve(ctx context.Context, nc net.Conn, hijacked *bufio.Reader,
 	c := &transport.Stream{
 		Conn: nc,
 		Session: &transport.Session{
+			Verified:  s.cfg.VerifyClients || s.cfg.VerifyClientURL != "",
 			ID:        rand.Text(),
 			Remote:    remote,
 			Transport: transportName,
@@ -119,7 +120,9 @@ func (s *Server) Serve(ctx context.Context, nc net.Conn, hijacked *bufio.Reader,
 	}
 
 	c.Stop = func() { _ = c.Close() }
-	ctx = context.WithValue(ctx, transport.ConnKey{}, func(node string) bool { return s.dispatch.Admit(c.Session, node) })
+	ctx = context.WithValue(ctx, transport.ConnKey{}, transport.Admission{URL: s.cfg.VerifyClientURL, Admit: func(node string) bool {
+		return s.dispatch.Admit(c.Session, node)
+	}})
 
 	if !s.dispatch.Register(c.Session) {
 		_ = c.Close()

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"crypto/rand"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"time"
@@ -49,6 +50,12 @@ func (c WorkerConfig) Normalize() (WorkerConfig, error) {
 		return c, errors.New("data dir is required")
 	}
 
+	if c.VerifyClientURL != "" {
+		u, err := url.Parse(c.VerifyClientURL)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.Fragment != "" {
+			return c, errors.New("verify-client-url requires an HTTP(S) URL")
+		}
+	}
 	c.Listen = cmp.Or(c.Listen, DefaultWorkerConfig.Listen)
 	c.FlushInterval = cmp.Or(max(c.FlushInterval, 0), DefaultWorkerConfig.FlushInterval)
 	c.SweepInterval = cmp.Or(max(c.SweepInterval, 0), DefaultWorkerConfig.SweepInterval)
@@ -127,10 +134,12 @@ func (w *Worker) Enable(app *nodus.Context) error {
 	}
 
 	w.router = router.New(filepath.Join(w.cfg.DataDir, "policy.json"), w.metrics, app.Active, func() bool { return w.dispatch.Blocked() })
+	w.router.RequirePolicy = w.info.VerifyClients && w.cfg.APIToken != ""
 	w.dispatch = dispatch.New(app, w.ledger, w.metrics, w.router)
 	w.router.Restore(w.dispatch.SnapshotConns(), w.dispatch.Kick)
 
 	w.inbound = inbound.New(inbound.Config{
+		VerifyClients: w.cfg.VerifyClients, VerifyClientURL: w.cfg.VerifyClientURL,
 		DataDir: w.cfg.DataDir, Listen: w.cfg.Listen, STUNListen: w.cfg.STUNListen, APIToken: w.cfg.APIToken,
 		TCPWriteTimeout: w.cfg.TCPWriteTimeout, ReadHeaderTimeout: w.cfg.ReadHeaderTimeout,
 		FlushInterval: w.cfg.FlushInterval, SweepInterval: w.cfg.SweepInterval,

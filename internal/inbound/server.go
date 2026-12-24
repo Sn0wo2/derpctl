@@ -25,6 +25,8 @@ import (
 type Config struct {
 	DataDir                      string
 	Listen                       string
+	VerifyClients                bool
+	VerifyClientURL              string
 	STUNListen                   string
 	APIToken                     string
 	TCPWriteTimeout              time.Duration
@@ -67,6 +69,7 @@ func (s *Server) Enable(app *nodus.Context) error {
 	s.derp = derpserver.New(s.priv, func(format string, args ...any) {
 		_ = caelum.Log(caelum.LevelDebug, "derp: "+fmt.Sprintf(format, args...))
 	})
+	s.derp.SetVerifyClient(s.cfg.VerifyClients)
 	s.derp.SetVerifyClientURL(transport.AdmitScheme + "://worker/admit")
 	s.derp.SetVerifyClientURLFailOpen(false)
 	s.derp.SetTCPWriteTimeout(s.cfg.TCPWriteTimeout)

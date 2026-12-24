@@ -1,6 +1,8 @@
 package router
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -28,13 +30,15 @@ func (d Device) Expired(now time.Time) bool {
 }
 
 type Router struct {
-	policyMu   sync.Mutex
-	devices    map[string]Device
-	policyPath string
-	revision   int64
-	metrics    *stats.WorkerMetrics
-	active     func() bool
-	blocked    func() bool
+	RequirePolicy bool
+	verification  *wire.Verification
+	policyMu      sync.Mutex
+	devices       map[string]Device
+	policyPath    string
+	revision      int64
+	metrics       *stats.WorkerMetrics
+	active        func() bool
+	blocked       func() bool
 }
 
 func New(policyPath string, m *stats.WorkerMetrics, active, blocked func() bool) *Router {
@@ -70,6 +74,9 @@ func (r *Router) Restore(conns map[string]*transport.Session, kick Kicker) {
 	defer r.policyMu.Unlock()
 
 	r.apply(p, conns, kick)
+	if r.RequirePolicy && p.Verification == nil {
+		r.revision = 0
+	}
 }
 
 func (r *Router) Apply(p wire.Policy, conns map[string]*transport.Session, kick Kicker) {
@@ -115,10 +122,19 @@ func (r *Router) Authorize(c *transport.Session, nodeKey string, now time.Time) 
 	defer r.policyMu.Unlock()
 
 	d, ok := r.devices[nodeKey]
-	if !r.active() || r.blocked() || (r.revision != 0 && (!ok || d.Expired(now))) {
+	if (c.RelayUserID != 0 && c.RelayUserID != d.UserID) || !r.active() || r.blocked() || d.Expired(now) {
 		return false
 	}
 
+	if !ok && (r.revision != 0 || r.RequirePolicy) {
+		if !c.Verified || r.verification == nil {
+			return false
+		}
+		sum := sha256.Sum256([]byte(nodeKey))
+		if r.verification.Denied[hex.EncodeToString(sum[:])] {
+			return false
+		}
+	}
 	c.Key = nodeKey
 	c.Limits.Store(d.limits)
 	c.Expiry.Store(d.ValidUntil)
@@ -140,6 +156,7 @@ func (r *Router) apply(p wire.Policy, conns map[string]*transport.Session, kick 
 		devices[k] = Device{DevicePolicy: d}
 	}
 
+	r.verification = p.Verification
 	old := r.devices
 	r.devices, r.revision = devices, p.Revision
 
@@ -163,8 +180,15 @@ func (r *Router) apply(p wire.Policy, conns map[string]*transport.Session, kick 
 			continue
 		}
 
-		switch d, ok := devices[c.Key]; {
-		case !ok:
+		d, ok := devices[c.Key]
+		if !ok && c.Verified && p.Verification != nil {
+			sum := sha256.Sum256([]byte(c.Key))
+			if _, wasManaged := old[c.Key]; !wasManaged && !p.Verification.Denied[hex.EncodeToString(sum[:])] {
+				continue
+			}
+		}
+		switch {
+		case !ok || (c.RelayUserID != 0 && c.RelayUserID != d.UserID):
 			kick(c, "policy")
 		case d.Expired(now):
 			kick(c, "expired")

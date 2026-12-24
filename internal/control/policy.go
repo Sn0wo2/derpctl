@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -43,12 +44,14 @@ func (p *PolicyEngine) Changed() {
 }
 
 type Published struct {
-	revision int64
-	devices  map[uint][]wire.DevicePolicy
-	hash     [sha256.Size]byte
-	changed  chan struct{}
+	verification map[uint]*wire.Verification
+	revision     int64
+	devices      map[uint][]wire.DevicePolicy
+	hash         [sha256.Size]byte
+	changed      chan struct{}
 }
 type State struct {
+	denied     []string
 	workers    []storage.Worker
 	candidates []Candidate
 	grants     []storage.GroupWorker
@@ -79,7 +82,7 @@ func (p *PolicyEngine) Policy(ctx context.Context, workerID uint) (wire.Policy, 
 		return wire.Policy{}, nil, err
 	}
 
-	return wire.Policy{Revision: pub.revision, Devices: pub.devices[workerID]}, pub.changed, nil
+	return wire.Policy{Verification: pub.verification[workerID], Revision: pub.revision, Devices: pub.devices[workerID]}, pub.changed, nil
 }
 
 func (p *PolicyEngine) Published(ctx context.Context) (<-chan struct{}, error) {
@@ -118,7 +121,7 @@ func (s *State) Digest() [sha256.Size]byte {
 
 	digest := sha256.New()
 	enc := json.NewEncoder(digest)
-	_ = errors.Join(enc.Encode(workers), enc.Encode(s.candidates), enc.Encode(grants))
+	_ = errors.Join(enc.Encode(workers), enc.Encode(s.candidates), enc.Encode(grants), enc.Encode(s.denied))
 
 	var sum [sha256.Size]byte
 	copy(sum[:], digest.Sum(nil))
@@ -210,7 +213,18 @@ func (p *PolicyEngine) Recompute(ctx context.Context) error {
 	}
 
 	devices := st.Build()
-	p.pub.Store(&Published{revision: rev, devices: devices, hash: st.hash, changed: make(chan struct{})})
+	v := &wire.Verification{Denied: make(map[string]bool, len(st.denied))}
+	for _, k := range st.denied {
+		v.Denied[k] = true
+	}
+	verification := make(map[uint]*wire.Verification, len(devices))
+	for id := range devices {
+		verification[id] = v
+	}
+	for _, grant := range st.grants {
+		delete(verification, grant.WorkerID)
+	}
+	p.pub.Store(&Published{verification: verification, revision: rev, devices: devices, hash: st.hash, changed: make(chan struct{})})
 
 	if prev != nil {
 		close(prev.changed)
@@ -250,6 +264,7 @@ func (p *PolicyEngine) Load(ctx context.Context) (*State, error) {
 
 	now := time.Now()
 
+	var denied []string
 	candidates := make([]Candidate, 0, len(devices))
 	for i := range devices {
 		d := &devices[i]
@@ -260,6 +275,8 @@ func (p *PolicyEngine) Load(ctx context.Context) (*State, error) {
 		}
 
 		if !d.Allowed(owner, now) {
+			sum := sha256.Sum256([]byte(d.NodeKey))
+			denied = append(denied, hex.EncodeToString(sum[:]))
 			continue
 		}
 
@@ -300,7 +317,8 @@ func (p *PolicyEngine) Load(ctx context.Context) (*State, error) {
 
 	slices.SortFunc(candidates, func(a, b Candidate) int { return cmp.Compare(a.NodeKey, b.NodeKey) })
 
-	return &State{workers: workers, candidates: candidates, grants: grants}, nil
+	slices.Sort(denied)
+	return &State{denied: denied, workers: workers, candidates: candidates, grants: grants}, nil
 }
 
 func (p *PolicyEngine) Refresh(ctx context.Context) {

@@ -8,6 +8,8 @@ import (
 )
 
 func bindWorkerFlags(fs *pflag.FlagSet, c *core.WorkerConfig) {
+	fs.BoolVar(&c.VerifyClients, "verify-clients", false, "verify DERP node keys with local tailscaled")
+	fs.StringVar(&c.VerifyClientURL, "verify-client-url", "", "HTTP(S) DERP admission controller (errors deny access)")
 	fs.StringVar(&c.STUNListen, "stun-listen", ":3478", "STUN UDP listen address (empty disables STUN)")
 	fs.StringVar(&c.RelayConfigPath, "relay-config", "", "JSON file listing peer relay nodes to run; each relay joins its own tailnet")
 	fs.DurationVar(&c.FlushInterval, "flush-interval", 2*time.Second, "how often per-connection traffic deltas are persisted to the local ledger")

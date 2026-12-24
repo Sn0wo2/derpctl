@@ -17,10 +17,14 @@ const (
 )
 
 type Policy struct {
-	Revision int64          `json:"revision"`
-	Devices  []DevicePolicy `json:"devices"`
+	Verification *Verification  `json:"verification,omitempty"`
+	Revision     int64          `json:"revision"`
+	Devices      []DevicePolicy `json:"devices"`
 }
 
+type Verification struct {
+	Denied map[string]bool `json:"denied,omitempty"`
+}
 type DevicePolicy struct {
 	NodeKey     string     `json:"node_key"`
 	DeviceID    uint       `json:"device_id"`

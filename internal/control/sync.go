@@ -194,7 +194,10 @@ func (c *Control) Sync(ctx context.Context, id uint, addr string, client *resty.
 	}
 
 	p, changed, err := c.engine.Policy(ctx, id)
-	if err == nil && rep.Info.AppliedRevision < p.Revision {
+	if !rep.Info.VerifyClients {
+		p.Verification = nil
+	}
+	if errs[0] == nil && err == nil && rep.Info.AppliedRevision < p.Revision {
 		err = httpx.Call(ctx, client, http.MethodPut, wire.PathWorkerPolicy, p, nil)
 	}
 
