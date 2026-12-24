@@ -17,12 +17,12 @@ derpctl all-in-one --hostname derp.example.com --data-dir /var/lib/derpctl
 
 This runs the manager and one worker in a single process. Save the admin token logged on first start, or set `--admin-token` or `DERPCTL_MANAGER_ADMIN_TOKEN`. Manager flags read `DERPCTL_MANAGER_*`, worker flags `DERPCTL_WORKER_*`, CLI client flags `DERPCTL_CLIENT_*` and global log flags `DERPCTL_LOG_*`, each name in uppercase with hyphens replaced by underscores; explicit flags win.
 
-| Service | Default listener | Exposure |
-|---|---|---|
-| Manager API | `127.0.0.1:8080` | Keep private. Publish map paths as needed |
-| DERP | `127.0.0.1:8081` | Proxy HTTPS on TCP 443. Set `--derp-port` to advertise another port |
-| STUN | `:3478` | Allow UDP directly |
-| Optional peer relay | Random UDP port per relay | Set `--relay-config` and allow the configured UDP ports |
+| Service             | Default listener          | Exposure                                                            |
+| ------------------- | ------------------------- | ------------------------------------------------------------------- |
+| Manager API         | `127.0.0.1:8080`          | Keep private. Publish map paths as needed                           |
+| DERP                | `127.0.0.1:8081`          | Proxy HTTPS on TCP 443. Set `--derp-port` to advertise another port |
+| STUN                | `:3478`                   | Allow UDP directly                                                  |
+| Optional peer relay | Random UDP port per relay | Set `--relay-config` and allow the configured UDP ports             |
 
 ## Reverse proxy
 
@@ -63,11 +63,11 @@ The CLI takes one `user nodekey [name]` per line: `derpctl devices sync --source
 
 Maps omit default regions by default; run `derpctl settings set --omit-default-regions=false` before exporting to keep Tailscale's servers.
 
-| Control plane | Configuration |
-|---|---|
-| Tailscale | Merge `derpMap` from `derpctl derpmap` or `/derpmap/tailscale.json` into the tailnet policy |
-| Headscale `derp.urls` | Add `https://manager.example.com/derpmap/headscale.json`. Remove the default URL to drop default regions |
-| Headscale `derp.paths` | Save `/derpmap/headscale.yaml` locally and list its path |
+| Control plane          | Configuration                                                                                            |
+| ---------------------- | -------------------------------------------------------------------------------------------------------- |
+| Tailscale              | Merge `derpMap` from `derpctl derpmap` or `/derpmap/tailscale.json` into the tailnet policy              |
+| Headscale `derp.urls`  | Add `https://manager.example.com/derpmap/headscale.json`. Remove the default URL to drop default regions |
+| Headscale `derp.paths` | Save `/derpmap/headscale.yaml` locally and list its path                                                 |
 
 Map endpoints are public by default. Set `--derpmap-token` and append `?token=` with the URL-encoded token to each map URL. For a private CA, pin the leaf certificate with the worker ID:
 

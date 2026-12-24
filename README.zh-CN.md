@@ -17,12 +17,12 @@ derpctl all-in-one --hostname derp.example.com --data-dir /var/lib/derpctl
 
 这条命令在同一进程中运行 Manager 和一个 Worker. 保存首次启动时日志中的管理员令牌, 或用 `--admin-token` 或 `DERPCTL_MANAGER_ADMIN_TOKEN` 指定. Manager 参数读取 `DERPCTL_MANAGER_*`, Worker 参数读取 `DERPCTL_WORKER_*`, CLI 客户端参数读取 `DERPCTL_CLIENT_*`, 全局日志参数读取 `DERPCTL_LOG_*` (参数名大写, 连字符换下划线), 显式参数优先
 
-| 服务 | 默认监听地址 | 对外开放方式 |
-|---|---|---|
-| Manager API | `127.0.0.1:8080` | 仅供内部管理, 按需公开地图接口 |
-| DERP | `127.0.0.1:8081` | 通过 HTTPS 代理开放 TCP 443, 其他公网端口用 `--derp-port` 声明 |
-| STUN | `:3478` | 直接放行 UDP |
-| 可选的 Peer Relay | 每个中继随机 UDP 端口 | 设置 `--relay-config` 并放行配置的 UDP 端口 |
+| 服务              | 默认监听地址          | 对外开放方式                                                   |
+| ----------------- | --------------------- | -------------------------------------------------------------- |
+| Manager API       | `127.0.0.1:8080`      | 仅供内部管理, 按需公开地图接口                                 |
+| DERP              | `127.0.0.1:8081`      | 通过 HTTPS 代理开放 TCP 443, 其他公网端口用 `--derp-port` 声明 |
+| STUN              | `:3478`               | 直接放行 UDP                                                   |
+| 可选的 Peer Relay | 每个中继随机 UDP 端口 | 设置 `--relay-config` 并放行配置的 UDP 端口                    |
 
 ## 反向代理
 
@@ -63,11 +63,11 @@ curl -fsS -H "Authorization: Bearer $HS_API_KEY" https://hs.example.com/api/v1/n
 
 地图默认移除官方区域; 上线期间执行 `derpctl settings set --omit-default-regions=false` 可在导出时保留 Tailscale 官方服务器
 
-| 控制平面 | 配置方式 |
-|---|---|
-| Tailscale | 将 `derpctl derpmap` 或 `/derpmap/tailscale.json` 返回的 `derpMap` 合并到 Tailnet 策略 |
-| Headscale `derp.urls` | 添加 `https://manager.example.com/derpmap/headscale.json`. 移除默认 URL 即可去掉默认区域 |
-| Headscale `derp.paths` | 将 `/derpmap/headscale.yaml` 保存为本地文件并填写其路径 |
+| 控制平面               | 配置方式                                                                                 |
+| ---------------------- | ---------------------------------------------------------------------------------------- |
+| Tailscale              | 将 `derpctl derpmap` 或 `/derpmap/tailscale.json` 返回的 `derpMap` 合并到 Tailnet 策略   |
+| Headscale `derp.urls`  | 添加 `https://manager.example.com/derpmap/headscale.json`. 移除默认 URL 即可去掉默认区域 |
+| Headscale `derp.paths` | 将 `/derpmap/headscale.yaml` 保存为本地文件并填写其路径                                  |
 
 地图接口默认公开. 设置 `--derpmap-token` 后, 在每个地图 URL 后追加 `?token=` 和 URL 编码后的令牌. 使用私有 CA 时, 用 Worker ID 固定代理的叶证书:
 
