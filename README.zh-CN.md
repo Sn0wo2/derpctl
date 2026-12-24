@@ -22,7 +22,7 @@ derpctl all-in-one --hostname derp.example.com --data-dir /var/lib/derpctl
 | Manager API | `127.0.0.1:8080` | 仅供内部管理, 按需公开地图接口 |
 | DERP | `127.0.0.1:8081` | 通过 HTTPS 代理开放 TCP 443, 其他公网端口用 `--derp-port` 声明 |
 | STUN | `:3478` | 直接放行 UDP |
-| 可选的 Peer Relay | 每个中继随机 UDP 端口 | 设置 `--relay-config` 并放行各自的 UDP 端口 |
+| 可选的 Peer Relay | 每个中继随机 UDP 端口 | 设置 `--relay-config` 并放行配置的 UDP 端口 |
 
 ## 反向代理
 
@@ -114,7 +114,7 @@ derpctl workers update "$WORKER_ID" --cert-name "sha256-raw:$(openssl x509 -in c
     "name": "tailnet-b",
     "auth_key": "tskey-auth-...",
     "hostname": "derp-b-relay",
-    "port": 40001,
+    "port": 40000,
     "tags": ["tag:relay"]
   }
 ]
@@ -127,7 +127,7 @@ derpctl all-in-one --hostname derp.example.com --data-dir /var/lib/derpctl \
   --relay-config /etc/derpctl/relays.json
 ```
 
-每个中继的状态存放在 Worker 数据目录下的 `relay/<name>` (`all-in-one` 下为 `worker/relay/<name>`), 且各自的 `port` 必须不同. 修改文件后重启 Worker; 首次注册成功后删除 `auth_key` 并保留状态目录. Headscale 用 `control_url` 指定 `https://hs.example.com`. 位于 NAT 后时转发配置的 UDP 端口, 并在 `static_endpoints` 写入公网地址. 用 `derpctl stats --protocol relay` 对照 `--protocol derp` 验证
+每个中继的状态存放在 Worker 数据目录下的 `relay/<name>` (`all-in-one` 下为 `worker/relay/<name>`). 同一个 Worker 上的多个 Tailnet 可填写相同的非零 `port` 共用 UDP 端口. 修改文件后重启 Worker. 首次注册成功后删除 `auth_key` 并保留状态目录. Headscale 用 `control_url` 指定 `https://hs.example.com`. 位于 NAT 后时转发配置的 UDP 端口, 并在 `static_endpoints` 写入公网地址. 用 `derpctl stats --protocol relay` 对照 `--protocol derp` 验证
 
 ## 分离部署
 
@@ -150,7 +150,7 @@ derpctl workers create --name fra1 --region-id 901 --hostname derp.example.com \
 
 如需 UDP 中继, 在 Worker 进程上添加 `--relay-config /etc/derpctl/relays.json`; 中继配置只保存在 Worker 本地, 不属于它的 Manager 记录
 
-**从未收到策略的 Worker 允许任意节点公钥接入, 且不限流量或速率.** 首次推送前限制公网访问. 缺少 Worker 令牌或登记的 API 地址时, Manager 无法推送策略; Manager 离线期间 Worker 继续执行上次策略
+**默认配置下, Worker 收到首份策略前允许任意节点公钥接入.** 首次推送前限制公网访问. `--verify-clients` 查询本机 tailscaled, `--verify-client-url` 向 HTTP(S) 验证服务提交 `NodePublic` 和 `Source`. 启用的 DERP 校验必须全部通过. 配有 Worker API 令牌时, 启用校验后需等待策略下发. 通过校验的未登记设备仅可使用无分组授权限制的 Worker, 不计入用户配额. 缺少 Worker 令牌或登记的 API 地址时, Manager 无法推送策略; Manager 离线期间 Worker 继续执行上次策略
 
 ## 准入和计量
 

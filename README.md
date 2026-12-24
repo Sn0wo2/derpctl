@@ -22,7 +22,7 @@ This runs the manager and one worker in a single process. Save the admin token l
 | Manager API | `127.0.0.1:8080` | Keep private. Publish map paths as needed |
 | DERP | `127.0.0.1:8081` | Proxy HTTPS on TCP 443. Set `--derp-port` to advertise another port |
 | STUN | `:3478` | Allow UDP directly |
-| Optional peer relay | Random UDP port per relay | Set `--relay-config` and allow each relay's UDP port |
+| Optional peer relay | Random UDP port per relay | Set `--relay-config` and allow the configured UDP ports |
 
 ## Reverse proxy
 
@@ -114,7 +114,7 @@ A relay node belongs to exactly one tailnet. A worker can run several of them: e
     "name": "tailnet-b",
     "auth_key": "tskey-auth-...",
     "hostname": "derp-b-relay",
-    "port": 40001,
+    "port": 40000,
     "tags": ["tag:relay"]
   }
 ]
@@ -127,7 +127,7 @@ derpctl all-in-one --hostname derp.example.com --data-dir /var/lib/derpctl \
   --relay-config /etc/derpctl/relays.json
 ```
 
-Each relay keeps its state under the worker's data directory at `relay/<name>` (`worker/relay/<name>` under `all-in-one`) and must use a distinct `port`. Restart the worker after editing the file; after the first registration remove `auth_key` and keep the state. Set `control_url` for Headscale (`https://hs.example.com`). Behind NAT, forward the configured UDP port and list the public address in `static_endpoints`. Verify with `derpctl stats --protocol relay` against `--protocol derp`.
+Each relay keeps its state under the worker's data directory at `relay/<name>` (`worker/relay/<name>` under `all-in-one`). To share a UDP port across tailnets on one worker, set the same nonzero `port` on each relay. Restart the worker after editing the file. After the first registration remove `auth_key` and keep the state. Set `control_url` for Headscale (`https://hs.example.com`). Behind NAT, forward the configured UDP port and list the public address in `static_endpoints`. Verify with `derpctl stats --protocol relay` against `--protocol derp`.
 
 ## Separate deployments
 
@@ -150,7 +150,7 @@ derpctl workers create --name fra1 --region-id 901 --hostname derp.example.com \
 
 For UDP relay, add `--relay-config /etc/derpctl/relays.json` to the worker; relay configuration stays on the worker and is not part of its manager record.
 
-**A worker that has never received policy admits every node key without limits.** Restrict exposure until the first push. Without a worker token or registered API URL, the manager cannot push policy; during an outage the worker keeps its last policy.
+**By default a worker admits every key before its first policy.** Restrict exposure until the first push. `--verify-clients` checks local tailscaled and `--verify-client-url` posts `NodePublic` and `Source` to an HTTP(S) controller. All enabled DERP checks must pass. With a worker API token, verification waits for policy. Verified unregistered keys are allowed only on workers without group grants and have no user quota. Without a worker token or registered API URL, the manager cannot push policy; during an outage the worker keeps its last policy.
 
 ## Admission and accounting
 
