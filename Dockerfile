@@ -1,11 +1,6 @@
-FROM --platform=$BUILDPLATFORM alpine AS certs
-RUN apk add --no-cache ca-certificates
-
-FROM scratch
-COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+FROM gcr.io/distroless/base-nossl-debian13:nonroot
 
 ARG TARGETPLATFORM
 COPY $TARGETPLATFORM/derpctl /app/derpctl
-WORKDIR /app
-USER 65532:65532
+ENV HOME=/home/nonroot
 ENTRYPOINT ["/app/derpctl"]

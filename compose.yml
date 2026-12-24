@@ -7,16 +7,16 @@ services:
     restart: unless-stopped
     user: "0:0"
     command:
-      - all-in-one
+      - worker
       - --hostname=${DERP_HOSTNAME}
       - --data-dir=/data
-      - --listen=0.0.0.0:8080
-      - --derp-listen=0.0.0.0:8081
+      - --admin-listen=0.0.0.0:8080
+      - --listen=0.0.0.0:8081
       - --derp-port=443
       - --stun-listen=:3478
       - --relay-config=/etc/derpctl/relays.json
     environment:
-      DERPCTL_MANAGER_ADMIN_TOKEN: ${ADMIN_TOKEN}
+      DERPCTL_WORKER_ADMIN_TOKEN: ${ADMIN_TOKEN}
     volumes:
       - ./derpctl-data:/data
       - ./relays.json:/etc/derpctl/relays.json:ro,Z
