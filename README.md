@@ -63,13 +63,9 @@ The CLI takes one `user nodekey [name]` per line: `derpctl devices sync --source
 
 Maps omit default regions by default; run `derpctl settings set --omit-default-regions=false` before exporting to keep Tailscale's servers.
 
-| Control plane          | Configuration                                                                                            |
-| ---------------------- | -------------------------------------------------------------------------------------------------------- |
-| Tailscale              | Merge `derpMap` from `derpctl derpmap` or `/derpmap/tailscale.json` into the tailnet policy              |
-| Headscale `derp.urls`  | Add `https://manager.example.com/derpmap/headscale.json`. Remove the default URL to drop default regions |
-| Headscale `derp.paths` | Save `/derpmap/headscale.yaml` locally and list its path                                                 |
+Merge `derpMap` from `derpctl derpmap` or `/derpmap/tailscale.json` into the Tailscale policy.
 
-Map endpoints are public by default. Set `--derpmap-token` and append `?token=` with the URL-encoded token to each map URL. For a private CA, pin the leaf certificate with the worker ID:
+The map download is public by default. Set `--derpmap-token` and append `?token=` with the URL-encoded token to the map URL. For a private CA, pin the leaf certificate with the worker ID:
 
 ```sh
 derpctl workers update "$WORKER_ID" --cert-name "sha256-raw:$(openssl x509 -in cert.pem -outform DER | sha256sum | cut -d' ' -f1)"
@@ -159,6 +155,6 @@ For UDP relay, add `--relay-config /etc/derpctl/relays.json` to the worker; rela
 - `ban` blocks access and disconnects clients, `kick` drops current connections, and `reset-quota` clears usage. Periods follow UTC.
 - DERP counts stream bytes including framing and keepalives; peer relay counts admitted UDP payload including Geneve framing. Bind messages and rate-limited drops are excluded; traffic from A to B counts as upload for A and download for B.
 - The worker buffers records until acknowledged; the manager applies each once, and a hard crash can lose up to one `--flush-interval` of usage.
-- Manager `/metrics` accepts the admin token or `--metrics-token`. Worker `/worker/v1/*`, `/metrics` and `/debug/clients` require `--api-token` as a bearer token on the DERP listener.
+- Worker `/worker/v1/*` requires `--api-token` as a bearer token on the DERP listener.
 
 Run `derpctl --help` for all commands.

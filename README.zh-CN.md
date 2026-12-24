@@ -63,13 +63,9 @@ curl -fsS -H "Authorization: Bearer $HS_API_KEY" https://hs.example.com/api/v1/n
 
 地图默认移除官方区域; 上线期间执行 `derpctl settings set --omit-default-regions=false` 可在导出时保留 Tailscale 官方服务器
 
-| 控制平面               | 配置方式                                                                                 |
-| ---------------------- | ---------------------------------------------------------------------------------------- |
-| Tailscale              | 将 `derpctl derpmap` 或 `/derpmap/tailscale.json` 返回的 `derpMap` 合并到 Tailnet 策略   |
-| Headscale `derp.urls`  | 添加 `https://manager.example.com/derpmap/headscale.json`. 移除默认 URL 即可去掉默认区域 |
-| Headscale `derp.paths` | 将 `/derpmap/headscale.yaml` 保存为本地文件并填写其路径                                  |
+将 `derpctl derpmap` 或 `/derpmap/tailscale.json` 返回的 `derpMap` 合并到 Tailscale 策略中。
 
-地图接口默认公开. 设置 `--derpmap-token` 后, 在每个地图 URL 后追加 `?token=` 和 URL 编码后的令牌. 使用私有 CA 时, 用 Worker ID 固定代理的叶证书:
+地图接口默认公开. 设置 `--derpmap-token` 后, 在地图 URL 后追加 `?token=` 和 URL 编码后的令牌. 使用私有 CA 时, 用 Worker ID 固定代理的叶证书:
 
 ```sh
 derpctl workers update "$WORKER_ID" --cert-name "sha256-raw:$(openssl x509 -in cert.pem -outform DER | sha256sum | cut -d' ' -f1)"
@@ -159,6 +155,6 @@ derpctl workers create --name fra1 --region-id 901 --hostname derp.example.com \
 - `ban` 禁止接入并断开连接, `kick` 只断开当前连接, `reset-quota` 清零本期用量. 周期按 UTC 划分
 - DERP 按字节统计数据流, 包含协议帧和保活包; Peer Relay 统计获准转发的 UDP 载荷, 包含 Geneve 封装. 绑定消息和因限速丢弃的包不计入; 从 A 到 B 的流量计入 A 的上行和 B 的下行
 - Worker 在本地缓存记录直到 Manager 确认, Manager 对每条记录只计量一次; 突然崩溃时最多丢失一个 `--flush-interval` 的用量
-- Manager 的 `/metrics` 接受管理员令牌或 `--metrics-token`. Worker 的 `/worker/v1/*`, `/metrics` 和 `/debug/clients` 需要以 Bearer 令牌携带 `--api-token`
+- Worker 的 `/worker/v1/*` 需要以 Bearer 令牌携带 `--api-token`
 
 使用 `derpctl --help` 查看全部命令
