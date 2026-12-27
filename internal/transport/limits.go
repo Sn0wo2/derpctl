@@ -30,22 +30,21 @@ func (l *Limits) Set(upBps, downBps int64) {
 
 		b.Lock()
 
-		var changed bool
-
 		switch {
+		case b.limiter == nil && bps <= 0, b.limiter != nil && b.limiter.Limit() == rate.Limit(bps):
+			b.Unlock()
+
+			continue
 		case bps <= 0:
-			changed = b.limiter != nil
 			b.limiter = nil
 		case b.limiter == nil:
 			b.limiter = rate.NewLimiter(rate.Limit(bps), burst)
-			changed = true
 		default:
-			changed = b.limiter.Limit() != rate.Limit(bps)
 			b.limiter.SetLimit(rate.Limit(bps))
 			b.limiter.SetBurst(burst)
 		}
 
-		if changed && b.changed != nil {
+		if b.changed != nil {
 			close(b.changed)
 			b.changed = nil
 		}

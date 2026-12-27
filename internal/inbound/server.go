@@ -77,9 +77,7 @@ func (s *Server) Start(app *nodus.Context, privateKey key.NodePrivate) error {
 	}
 
 	if err := app.BeforeCleanup(func() error {
-		s.Dispatcher.Flush()
-
-		if n := s.Dispatcher.Pending(); n > 0 {
+		if n := s.Dispatcher.Flush(); n > 0 {
 			return fmt.Errorf("ledger: %d records not persisted on shutdown", n)
 		}
 
@@ -91,9 +89,7 @@ func (s *Server) Start(app *nodus.Context, privateKey key.NodePrivate) error {
 	if err := app.Go(func(ctx context.Context) error {
 		<-ctx.Done()
 
-		for _, c := range s.Dispatcher.SnapshotConns() {
-			s.Dispatcher.Kick(c, "shutdown")
-		}
+		s.Dispatcher.Shutdown()
 
 		_ = s.derp.Close()
 
@@ -108,28 +104,20 @@ func (s *Server) Start(app *nodus.Context, privateKey key.NodePrivate) error {
 		}
 	}
 
-	for _, task := range []struct {
-		interval time.Duration
-		run      func()
-	}{
-		{s.FlushInterval, s.Dispatcher.Flush},
-		{s.SweepInterval, func() { s.Dispatcher.Sweep(time.Now()) }},
-	} {
-		if err := app.Go(func(ctx context.Context) error {
-			ticker := time.NewTicker(task.interval)
-			defer ticker.Stop()
+	if err := app.Go(func(ctx context.Context) error {
+		sweep := time.NewTicker(s.SweepInterval)
+		defer sweep.Stop()
 
-			for {
-				select {
-				case <-ctx.Done():
-					return nil
-				case <-ticker.C:
-					task.run()
-				}
+		for {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-sweep.C:
+				s.Dispatcher.Sweep(time.Now())
 			}
-		}); err != nil {
-			return err
 		}
+	}); err != nil {
+		return err
 	}
 
 	e := echo.New()

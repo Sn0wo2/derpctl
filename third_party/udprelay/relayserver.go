@@ -6,7 +6,6 @@ package udprelay
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/netip"
 	"sync"
@@ -40,10 +39,6 @@ func init() {
 	localapi.Register("debug-peer-relay-sessions", servePeerRelayDebugSessions)
 }
 
-// servePeerRelayDebugSessions is an HTTP handler for the Local API that
-// returns debug/status information for peer relay sessions being relayed by
-// this Tailscale node. It writes a JSON-encoded [status.ServerStatus] into the
-// HTTP response, or returns an HTTP 405/500 with error text as the body.
 func servePeerRelayDebugSessions(h *localapi.Handler, w http.ResponseWriter, r *http.Request) {
 	if r.Method != "GET" {
 		http.Error(w, "GET required", http.StatusMethodNotAllowed)
@@ -56,13 +51,8 @@ func servePeerRelayDebugSessions(h *localapi.Handler, w http.ResponseWriter, r *
 		return
 	}
 
-	st := e.serverStatus()
-	j, err := json.Marshal(st)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("failed to marshal json: %v", err), http.StatusInternalServerError)
-		return
-	}
-	w.Write(j)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(e.serverStatus())
 }
 
 // newExtension is an [ipnext.NewExtensionFn] that creates a new relay server
@@ -181,14 +171,9 @@ func (e *extension) onAllocReq(req magicsock.UDPRelayAllocReq) {
 	if e.shutdown || e.gate == nil {
 		return
 	}
+	e.handleRelayServerLifetimeLocked()
 	if e.rs == nil {
-		if !e.relayServerShouldBeRunningLocked() {
-			return
-		}
-		e.tryStartRelayServerLocked()
-		if e.rs == nil {
-			return
-		}
+		return
 	}
 	se, err := e.rs.allocateEndpoint(pair, nodes, e.gate, e)
 	if err != nil {
@@ -218,12 +203,22 @@ func (e *extension) onAllocReq(req magicsock.UDPRelayAllocReq) {
 	})
 }
 
-func (e *extension) tryStartRelayServerLocked() {
+func (e *extension) handleRelayServerLifetimeLocked() {
+	if e.shutdown || e.port == nil || e.hasNodeAttrDisableRelayServer {
+		e.stopRelayServerLocked()
+		return
+	}
+	if e.rs != nil {
+		if e.rs.ctx.Err() == nil {
+			return
+		}
+		e.stopRelayServerLocked()
+	}
 	listeners.Lock()
 	defer listeners.Unlock()
 	port := *e.port
 	rs := listeners.ports[port]
-	if rs == nil {
+	if rs == nil || rs.ctx.Err() != nil {
 		var err error
 		rs, err = NewServer(e.logf, port, false, e.sys.UserMetricsRegistry(), e.sys.ControlKnobs())
 		if err != nil {
@@ -240,21 +235,6 @@ func (e *extension) tryStartRelayServerLocked() {
 	rs.members[e] = e.derpMapView
 	e.disco = key.NewDisco()
 	e.rs = rs
-}
-
-func (e *extension) relayServerShouldBeRunningLocked() bool {
-	return !e.shutdown && e.port != nil && !e.hasNodeAttrDisableRelayServer
-}
-
-// handleRelayServerLifetimeLocked handles the lifetime of [e.rs].
-func (e *extension) handleRelayServerLifetimeLocked() {
-	if !e.relayServerShouldBeRunningLocked() {
-		e.stopRelayServerLocked()
-		return
-	} else if e.rs != nil {
-		return // already running
-	}
-	e.tryStartRelayServerLocked()
 }
 
 func (e *extension) selfNodeViewChanged(nodeView tailcfg.NodeView) {
@@ -291,7 +271,9 @@ func (e *extension) stopRelayServerLocked() {
 	defer listeners.Unlock()
 	delete(rs.members, e)
 	if len(rs.members) == 0 {
-		delete(listeners.ports, *e.port)
+		if listeners.ports[*e.port] == rs {
+			delete(listeners.ports, *e.port)
+		}
 		rs.Close()
 		return
 	}
@@ -341,16 +323,10 @@ func (e *extension) Shutdown() error {
 func (e *extension) serverStatus() status.ServerStatus {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	st := status.ServerStatus{
-		UDPPort:  nil,
-		Sessions: nil,
+	if e.rs == nil || e.rs.ctx.Err() != nil {
+		return status.ServerStatus{}
 	}
-	if e.rs == nil {
-		return st
-	}
-	st.UDPPort = new(*e.port)
-	st.Sessions = e.rs.sessions(e)
-	return st
+	return status.ServerStatus{UDPPort: new(e.rs.uc4Port), Sessions: e.rs.sessions(e)}
 }
 
 var extensions sync.Map

@@ -1,33 +1,18 @@
 package control
 
 import (
-	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
-	"slices"
 	"time"
 
 	"github.com/Sn0wo2/caelum"
+	"github.com/Sn0wo2/derpctl/internal/common"
 	"github.com/Sn0wo2/derpctl/internal/dispatch"
 	"github.com/Sn0wo2/derpctl/internal/storage"
-	"github.com/Sn0wo2/derpctl/internal/wire"
 	"gorm.io/gorm"
 )
 
-type PolicyEngine struct {
-	db       *gorm.DB
-	cfg      Config
-	dirty    chan struct{}
-	workerID uint
-	dispatch *dispatch.Dispatcher
-	hash     [sha256.Size]byte
-	revision int64
-}
-
-func (p *PolicyEngine) Changed() {
+func (p *Engine) Changed() {
 	select {
 	case p.dirty <- struct{}{}:
 	default:
@@ -36,19 +21,19 @@ func (p *PolicyEngine) Changed() {
 
 var (
 	policyDeviceColumns = []string{
-		"id", "o_auth_node", "o_auth_until", "node_key", "user_id", "active", "banned", "expires_at", "kick_seq",
-		"quota_bytes", "quota_mode", "quota_reset", "quota_reset_day", "quota_used_up", "quota_used_down",
+		"o_auth_node", "o_auth_until", "node_key", "user_id", "active", "banned", "expires_at", "kick_seq",
+		"quota_bytes", "quota_mode", "quota_used_up", "quota_used_down",
 		"rate_up_bps", "rate_down_bps",
 	}
 	policyUserColumns = []string{
 		"id", "group_id", "banned", "expires_at", "kick_seq",
-		"quota_bytes", "quota_mode", "quota_reset", "quota_reset_day", "quota_used_up", "quota_used_down",
+		"quota_bytes", "quota_mode", "quota_used_up", "quota_used_down",
 		"rate_up_bps", "rate_down_bps",
 	}
 )
 
-func (p *PolicyEngine) Recompute(ctx context.Context) error {
-	db := p.db.WithContext(ctx)
+func (p *Engine) Recompute(ctx context.Context) error {
+	db := p.DB.WithContext(ctx)
 
 	var (
 		groups  []uint
@@ -74,15 +59,15 @@ func (p *PolicyEngine) Recompute(ctx context.Context) error {
 
 	now := time.Now()
 
-	policy := wire.Policy{Devices: make([]wire.DevicePolicy, 0, len(devices))}
+	policy := dispatch.Policy{Devices: make(map[string]dispatch.Device, len(devices))}
 
 	allowed := make(map[uint]bool, len(groups))
 	for _, id := range groups {
 		allowed[id] = true
 	}
 
-	if len(allowed) == 0 {
-		policy.Verification = &wire.Verification{Denied: map[string]bool{}}
+	if len(allowed) == 0 && p.cfg.AllowVerifiedUnregistered {
+		policy.Denied = map[string]bool{}
 	}
 
 	for i := range devices {
@@ -97,10 +82,16 @@ func (p *PolicyEngine) Recompute(ctx context.Context) error {
 			continue
 		}
 
+		key, err := common.NormalizeNodeKey(d.NodeKey)
+		if err != nil {
+			_ = caelum.Warn("policy device skipped", caelum.String("node_key", d.NodeKey), caelum.Err(err))
+
+			continue
+		}
+
 		if !d.Allowed(owner, now) {
-			if policy.Verification != nil {
-				sum := sha256.Sum256([]byte(d.NodeKey))
-				policy.Verification.Denied[hex.EncodeToString(sum[:])] = true
+			if policy.Denied != nil {
+				policy.Denied[key] = true
 			}
 
 			continue
@@ -121,8 +112,8 @@ func (p *PolicyEngine) Recompute(ctx context.Context) error {
 			}
 		}
 
-		entry := wire.DevicePolicy{
-			NodeKey: d.NodeKey, DeviceID: d.ID, KickSeq: kick, RateUpBps: max(up, 0), RateDownBps: max(down, 0),
+		entry := dispatch.Device{
+			KickSeq: kick, RateUpBps: max(up, 0), RateDownBps: max(down, 0),
 		}
 
 		if owner != nil {
@@ -130,33 +121,20 @@ func (p *PolicyEngine) Recompute(ctx context.Context) error {
 		}
 
 		if until := d.ValidUntil(owner); until != nil {
-			entry.ValidUntil = new(until.UTC())
+			entry.ValidUntil = until.UTC()
 		}
 
-		policy.Devices = append(policy.Devices, entry)
+		policy.Devices[key] = entry
 	}
 
-	slices.SortFunc(policy.Devices, func(a, b wire.DevicePolicy) int { return cmp.Compare(a.NodeKey, b.NodeKey) })
-
-	data, err := json.Marshal(policy)
-	if err != nil {
-		return err
+	if revision := p.dispatch.UpdatePolicy(policy); revision != 0 {
+		_ = caelum.Info("local policy applied", caelum.Int64("revision", revision))
 	}
-
-	hash := sha256.Sum256(data)
-	if hash == p.hash {
-		return nil
-	}
-
-	policy.Revision = max(time.Now().UnixMilli(), p.revision+1)
-	p.dispatch.UpdatePolicy(policy)
-	p.hash, p.revision = hash, policy.Revision
-	_ = caelum.Info("local policy applied", caelum.Int64("revision", policy.Revision))
 
 	return nil
 }
 
-func (p *PolicyEngine) PolicyLoop(ctx context.Context) error {
+func (p *Engine) PolicyLoop(ctx context.Context) error {
 	tick := time.NewTicker(p.cfg.PolicyInterval)
 	defer tick.Stop()
 

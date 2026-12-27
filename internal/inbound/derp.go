@@ -134,8 +134,6 @@ func (s *Server) Serve(ctx context.Context, nc net.Conn, hijacked *bufio.Reader,
 		if e := recover(); e != nil {
 			_ = caelum.Error("derp connection panic",
 				caelum.String("remote", remote), caelum.Any("panic", e), caelum.String("stack", string(debug.Stack())))
-
-			_ = c.Close()
 		}
 	}()
 
@@ -145,7 +143,12 @@ func (s *Server) Serve(ctx context.Context, nc net.Conn, hijacked *bufio.Reader,
 		reader = netutil.NewDrainBufConn(c, hijacked)
 	}
 
-	s.derp.Accept(ctx, c, bufio.NewReadWriter(bufio.NewReaderSize(reader, 1<<10), nil), remote)
+	_, port, _ := net.SplitHostPort(nc.RemoteAddr().String())
+	if port == "" {
+		port = "0"
+	}
+
+	s.derp.Accept(ctx, c, bufio.NewReadWriter(bufio.NewReaderSize(reader, 1<<10), nil), net.JoinHostPort(remote, port))
 }
 
 func clientAddr(r *http.Request) string {

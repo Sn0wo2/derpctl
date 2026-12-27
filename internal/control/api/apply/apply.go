@@ -258,34 +258,29 @@ func Act[T any](db *gorm.DB, c *echo.Context, action string) error {
 		return err
 	}
 
-	update := func(tx *gorm.DB, values map[string]any) error {
-		res := tx.Model(new(T)).Where("id = ?", id).Updates(values)
-		switch {
-		case res.Error != nil:
-			return res.Error
-		case res.RowsAffected == 0:
-			return httpx.ErrNotFound
-		}
+	var values map[string]any
 
-		return nil
+	switch action {
+	case "ban":
+		values = map[string]any{"banned": true, "ban_reason": in.Reason}
+	case "unban":
+		values = map[string]any{"banned": false, "ban_reason": ""}
+	case "kick":
+		values = map[string]any{"kick_seq": gorm.Expr("kick_seq + 1")}
+	case "reset-quota":
+		values = map[string]any{"quota_used_up": 0, "quota_used_down": 0, "quota_period_start": time.Now().UTC()}
+	default:
+		return httpx.ErrInternal
 	}
 
-	return db.Transaction(func(tx *gorm.DB) error {
-		switch action {
-		case "ban":
-			return update(tx, map[string]any{"banned": true, "ban_reason": in.Reason})
-		case "unban":
-			return update(tx, map[string]any{"banned": false, "ban_reason": ""})
-		case "kick":
-			return update(tx, map[string]any{"kick_seq": gorm.Expr("kick_seq + 1")})
-		case "reset-quota":
-			return update(tx, map[string]any{
-				"quota_used_up":      0,
-				"quota_used_down":    0,
-				"quota_period_start": time.Now().UTC(),
-			})
-		}
+	res := db.Model(new(T)).Where("id = ?", id).Updates(values)
+	if res.Error != nil {
+		return res.Error
+	}
 
-		return httpx.ErrInternal
-	})
+	if res.RowsAffected == 0 {
+		return httpx.ErrNotFound
+	}
+
+	return nil
 }

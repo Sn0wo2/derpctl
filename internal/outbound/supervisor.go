@@ -78,7 +78,7 @@ func LoadRelays(configPath, dataDir string) ([]RelayConfig, error) {
 
 		if rc.ControlURL != "" {
 			u, err := url.Parse(rc.ControlURL)
-			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.Fragment != "" {
 				return nil, fmt.Errorf("relay %q: control_url must be an http(s) URL", rc.Name)
 			}
 		}
@@ -91,7 +91,7 @@ func LoadRelays(configPath, dataDir string) ([]RelayConfig, error) {
 		}
 
 		for _, addr := range rc.StaticAddrs {
-			if !addr.IsValid() {
+			if !addr.IsValid() || addr.Port() == 0 || addr.Addr().IsUnspecified() {
 				return nil, fmt.Errorf("relay %q: invalid static endpoint", rc.Name)
 			}
 		}
@@ -180,7 +180,16 @@ func (rc RelayConfig) Serve(ctx context.Context, dir string, gate udprelay.Gate)
 		return fmt.Errorf("enable relay server: %w", err)
 	}
 
-	_ = caelum.Info("peer relay enabled", caelum.String("relay", rc.Name), caelum.Int("udp_port", int(rc.Port)))
+	status, err := lc.DebugPeerRelaySessions(ctx)
+	if err != nil {
+		return fmt.Errorf("check relay server: %w", err)
+	}
+
+	if status.UDPPort == nil {
+		return fmt.Errorf("relay not listening on UDP port %d, check port availability and tailnet policy", rc.Port)
+	}
+
+	_ = caelum.Info("peer relay enabled", caelum.String("relay", rc.Name), caelum.Int("udp_port", int(*status.UDPPort)))
 
 	<-ctx.Done()
 

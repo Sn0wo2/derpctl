@@ -9,23 +9,10 @@ import (
 	"gorm.io/gorm"
 )
 
-type Scheduler struct {
-	DB      *gorm.DB
-	Config  ScheduleConfig
-	Changed func()
-}
-
-type ScheduleConfig struct {
-	HourlyRetention  time.Duration
-	DailyRetention   time.Duration
-	SessionRetention time.Duration
-	ScheduleInterval time.Duration
-}
-
-func (s *Scheduler) ScheduleLoop(ctx context.Context) error {
+func (s *Accounting) ScheduleLoop(ctx context.Context) error {
 	s.Schedule(ctx)
 
-	tick := time.NewTicker(s.Config.ScheduleInterval)
+	tick := time.NewTicker(s.ScheduleInterval)
 	defer tick.Stop()
 
 	for {
@@ -38,7 +25,7 @@ func (s *Scheduler) ScheduleLoop(ctx context.Context) error {
 	}
 }
 
-func (s *Scheduler) Schedule(ctx context.Context) {
+func (s *Accounting) Schedule(ctx context.Context) {
 	db := s.DB.WithContext(ctx)
 	now := time.Now().UTC()
 
@@ -46,7 +33,7 @@ func (s *Scheduler) Schedule(ctx context.Context) {
 	if reset > 0 {
 		_ = caelum.Info("quota periods reset", caelum.Int("rows", reset))
 
-		s.Changed()
+		s.NotifyChange()
 	}
 
 	if err != nil && ctx.Err() == nil {
@@ -63,14 +50,13 @@ func ResetQuotas(db *gorm.DB, now time.Time) (int, error) {
 
 	for _, model := range []any{&storage.User{}, &storage.Device{}} {
 		var periods []struct {
-			ID               uint
-			QuotaReset       string
-			QuotaResetDay    int
-			QuotaPeriodStart time.Time
+			QuotaReset    string
+			QuotaResetDay int
 		}
 
 		err := db.Model(model).
-			Select("id", "quota_reset", "quota_reset_day", "quota_period_start").
+			Distinct("quota_reset", "quota_reset_day").
+			Where("quota_period_start < ?", now.UTC().Truncate(24*time.Hour)).
 			Where("quota_reset IN ?", []string{storage.ResetDaily, storage.ResetWeekly, storage.ResetMonthly}).
 			Find(&periods).Error
 		if err != nil {
@@ -79,12 +65,9 @@ func ResetQuotas(db *gorm.DB, now time.Time) (int, error) {
 
 		for _, p := range periods {
 			start := storage.PeriodStart(p.QuotaReset, p.QuotaResetDay, now)
-			if !p.QuotaPeriodStart.Before(start) {
-				continue
-			}
 
 			res := db.Model(model).
-				Where("id = ? AND quota_period_start < ?", p.ID, start).
+				Where("quota_reset = ? AND quota_reset_day = ? AND quota_period_start < ?", p.QuotaReset, p.QuotaResetDay, start).
 				UpdateColumns(map[string]any{"quota_used_up": 0, "quota_used_down": 0, "quota_period_start": start})
 			if res.Error != nil {
 				return total, res.Error
@@ -97,16 +80,16 @@ func ResetQuotas(db *gorm.DB, now time.Time) (int, error) {
 	return total, nil
 }
 
-func (s *Scheduler) Cleanup(db *gorm.DB, now time.Time) error {
+func (s *Accounting) Cleanup(db *gorm.DB, now time.Time) error {
 	for _, c := range []struct {
 		model     any
 		column    string
 		retention time.Duration
 		step      time.Duration
 	}{
-		{&storage.TrafficHourly{}, "bucket", s.Config.HourlyRetention, time.Hour},
-		{&storage.TrafficDaily{}, "bucket", s.Config.DailyRetention, 24 * time.Hour},
-		{&storage.Session{}, "ended_at", s.Config.SessionRetention, 0},
+		{&storage.TrafficHourly{}, "bucket", s.HourlyRetention, time.Hour},
+		{&storage.TrafficDaily{}, "bucket", s.DailyRetention, 24 * time.Hour},
+		{&storage.Session{}, "ended_at", s.SessionRetention, 0},
 	} {
 		cutoff := now.Add(-c.retention)
 		if c.step > 0 {

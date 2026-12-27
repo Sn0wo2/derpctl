@@ -13,8 +13,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"runtime"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -77,7 +79,8 @@ type Server struct {
 	uc6Port             uint16          // zero if len(uc6) is zero, otherwise nonzero
 	closeOnce           sync.Once
 	wg                  sync.WaitGroup
-	closeCh             chan struct{}
+	ctx                 context.Context
+	cancel              context.CancelFunc
 	netChecker          *netcheck.Client
 	metrics             *metrics
 	netMon              *netmon.Monitor
@@ -161,7 +164,7 @@ func blakeMACFromBindMsg(blakeKey [blake2s.Size]byte, src netip.AddrPort, msg di
 	return out, nil
 }
 
-func (e *serverEndpoint) handleDiscoControlMsg(from netip.AddrPort, senderIndex int, discoMsg disco.Message, serverDisco key.DiscoPublic, macSecrets views.Slice[[blake2s.Size]byte], now mono.Time, m endpointUpdater) (write []byte, to netip.AddrPort) {
+func (e *serverEndpoint) handleDiscoControlMsg(from netip.AddrPort, senderIndex int, discoMsg disco.Message, macSecrets views.Slice[[blake2s.Size]byte], now mono.Time, m *metrics) (write []byte, to netip.AddrPort) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	lastState := e.stateLocked()
@@ -171,29 +174,13 @@ func (e *serverEndpoint) handleDiscoControlMsg(from netip.AddrPort, senderIndex 
 		return nil, netip.AddrPort{}
 	}
 
-	if senderIndex != 0 && senderIndex != 1 {
-		return nil, netip.AddrPort{}
-	}
-
-	otherSender := 0
-	if senderIndex == 0 {
-		otherSender = 1
-	}
-
-	validateVNIAndRemoteKey := func(common disco.BindUDPRelayEndpointCommon) error {
-		if common.VNI != e.vni {
-			return errors.New("mismatching VNI")
-		}
-		if common.RemoteKey.Compare(e.discoPubKeys.Get()[otherSender]) != 0 {
-			return errors.New("mismatching RemoteKey")
-		}
-		return nil
+	valid := func(msg disco.BindUDPRelayEndpointCommon) bool {
+		return msg.VNI == e.vni && msg.RemoteKey == e.discoPubKeys.Get()[1-senderIndex]
 	}
 
 	switch discoMsg := discoMsg.(type) {
 	case *disco.BindUDPRelayEndpoint:
-		err := validateVNIAndRemoteKey(discoMsg.BindUDPRelayEndpointCommon)
-		if err != nil {
+		if !valid(discoMsg.BindUDPRelayEndpointCommon) {
 			// silently drop
 			return nil, netip.AddrPort{}
 		}
@@ -205,16 +192,15 @@ func (e *serverEndpoint) handleDiscoControlMsg(from netip.AddrPort, senderIndex 
 		m := new(disco.BindUDPRelayEndpointChallenge)
 		m.VNI = e.vni
 		m.Generation = discoMsg.Generation
-		m.RemoteKey = e.discoPubKeys.Get()[otherSender]
+		m.RemoteKey = discoMsg.RemoteKey
 		reply := make([]byte, packet.GeneveFixedHeaderLength, 512)
 		gh := packet.GeneveHeader{Control: true, Protocol: packet.GeneveProtocolDisco}
 		gh.VNI.Set(e.vni)
-		err = gh.Encode(reply)
-		if err != nil {
+		if err := gh.Encode(reply); err != nil {
 			return nil, netip.AddrPort{}
 		}
 		reply = append(reply, disco.Magic...)
-		reply = serverDisco.AppendTo(reply)
+		reply = e.serverDisco.AppendTo(reply)
 		mac, err := blakeMACFromBindMsg(macSecrets.At(0), from, m.BindUDPRelayEndpointCommon)
 		if err != nil {
 			return nil, netip.AddrPort{}
@@ -224,8 +210,7 @@ func (e *serverEndpoint) handleDiscoControlMsg(from netip.AddrPort, senderIndex 
 		reply = append(reply, box...)
 		return reply, from
 	case *disco.BindUDPRelayEndpointAnswer:
-		err := validateVNIAndRemoteKey(discoMsg.BindUDPRelayEndpointCommon)
-		if err != nil {
+		if !valid(discoMsg.BindUDPRelayEndpointCommon) {
 			// silently drop
 			return nil, netip.AddrPort{}
 		}
@@ -271,7 +256,7 @@ func (e *serverEndpoint) handleDiscoControlMsg(from netip.AddrPort, senderIndex 
 	}
 }
 
-func (e *serverEndpoint) handleSealedDiscoControlMsg(from netip.AddrPort, b []byte, serverDisco key.DiscoPublic, macSecrets views.Slice[[blake2s.Size]byte], now mono.Time, m endpointUpdater) (write []byte, to netip.AddrPort) {
+func (e *serverEndpoint) handleSealedDiscoControlMsg(from netip.AddrPort, b []byte, macSecrets views.Slice[[blake2s.Size]byte], now mono.Time, m *metrics) (write []byte, to netip.AddrPort) {
 	senderRaw, isDiscoMsg := disco.Source(b)
 	if !isDiscoMsg {
 		// Not a Disco message
@@ -302,48 +287,35 @@ func (e *serverEndpoint) handleSealedDiscoControlMsg(from netip.AddrPort, b []by
 		return nil, netip.AddrPort{}
 	}
 
-	return e.handleDiscoControlMsg(from, senderIndex, discoMsg, serverDisco, macSecrets, now, m)
+	return e.handleDiscoControlMsg(from, senderIndex, discoMsg, macSecrets, now, m)
 }
 
 func (e *serverEndpoint) handleDataPacket(from netip.AddrPort, b []byte, now mono.Time) (write []byte, to netip.AddrPort) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if !e.isBoundLocked() {
-		// not a control packet, but serverEndpoint isn't bound
+	if e.closed || e.flow == nil {
 		return nil, netip.AddrPort{}
 	}
-	if e.stateLocked() == endpointClosed {
-		// endpoint was closed in [Server.endpointGC]
-		return nil, netip.AddrPort{}
-	}
-	switch {
-	case from == e.boundAddrPorts[0]:
-		if !e.flow.Forward(0, len(b)) {
-			return nil, netip.AddrPort{}
-		}
-
-		e.lastSeen[0] = now
-		e.packetsRx[0]++
-		e.bytesRx[0] += uint64(len(b))
-		return b, e.boundAddrPorts[1]
-	case from == e.boundAddrPorts[1]:
-		if !e.flow.Forward(1, len(b)) {
-			return nil, netip.AddrPort{}
-		}
-
-		e.lastSeen[1] = now
-		e.packetsRx[1]++
-		e.bytesRx[1] += uint64(len(b))
-		return b, e.boundAddrPorts[0]
+	var sender int
+	switch from {
+	case e.boundAddrPorts[0]:
+	case e.boundAddrPorts[1]:
+		sender = 1
 	default:
-		// unrecognized source
 		return nil, netip.AddrPort{}
 	}
+	if !e.flow.Forward(sender, len(b)) {
+		return nil, netip.AddrPort{}
+	}
+	e.lastSeen[sender] = now
+	e.packetsRx[sender]++
+	e.bytesRx[sender] += uint64(len(b))
+	return b, e.boundAddrPorts[1-sender]
 }
 
 // maybeExpire checks if the endpoint has expired according to the provided timeouts and sets its closed state accordingly.
 // True is returned if the endpoint was expired and closed.
-func (e *serverEndpoint) maybeExpire(now mono.Time, bindLifetime, steadyStateLifetime time.Duration, m endpointUpdater) bool {
+func (e *serverEndpoint) maybeExpire(now mono.Time, bindLifetime, steadyStateLifetime time.Duration, m *metrics) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	before := e.stateLocked()
@@ -385,7 +357,7 @@ func (e *serverEndpoint) stateLocked() endpointState {
 	switch {
 	case e == nil, e.closed:
 		return endpointClosed
-	case e.boundAddrPorts[0].IsValid() && e.boundAddrPorts[1].IsValid():
+	case e.isBoundLocked():
 		return endpointOpen
 	default:
 		return endpointConnecting
@@ -415,7 +387,6 @@ func NewServer(logf logger.Logf, port uint16, onlyStaticAddrPorts bool, metrics 
 		disco:                 key.NewDisco(),
 		bindLifetime:          defaultBindLifetime,
 		steadyStateLifetime:   defaultSteadyStateLifetime,
-		closeCh:               make(chan struct{}),
 		onlyStaticAddrPorts:   onlyStaticAddrPorts,
 		serverEndpointByDisco: make(map[allocation]*serverEndpoint),
 		nextVNI:               minVNI,
@@ -423,7 +394,6 @@ func NewServer(logf logger.Logf, port uint16, onlyStaticAddrPorts bool, metrics 
 		controlKnobs:          knobs,
 	}
 	s.discoPublic = s.disco.Public()
-	s.metrics = registerMetrics(metrics)
 
 	// TODO(creachadair): Find a way to plumb this in during initialization.
 	// As-written, messages published here will not be seen by other components
@@ -432,6 +402,7 @@ func NewServer(logf logger.Logf, port uint16, onlyStaticAddrPorts bool, metrics 
 	s.bus = bus
 	netMon, err := netmon.New(s.bus, logf)
 	if err != nil {
+		s.bus.Close()
 		return nil, err
 	}
 	s.netMon = netMon
@@ -449,84 +420,61 @@ func NewServer(logf logger.Logf, port uint16, onlyStaticAddrPorts bool, metrics 
 		},
 	}
 
-	err = s.bindSockets(port)
-	if err != nil {
+	if err := s.bindSockets(port); err != nil {
+		s.netMon.Close()
+		s.bus.Close()
 		return nil, err
 	}
-	s.startPacketReaders()
+	s.metrics = registerMetrics(metrics)
+	s.ctx, s.cancel = context.WithCancel(context.Background())
 
 	if !s.onlyStaticAddrPorts {
-		s.wg.Add(1)
-		go s.addrDiscoveryLoop()
+		s.wg.Go(s.addrDiscoveryLoop)
 	}
 
-	s.wg.Add(1)
-	go s.endpointGCLoop()
+	s.wg.Go(s.endpointGCLoop)
+	s.startPacketReaders()
 
 	return s, nil
 }
 
 func (s *Server) startPacketReaders() {
-	for i, uc := range s.uc4 {
-		var other batching.Conn
-		if len(s.uc6) > 0 {
-			other = s.uc6[min(len(s.uc6)-1, i)]
+	s.wg.Add(len(s.uc4) + len(s.uc6))
+	sockets := [2][]batching.Conn{s.uc4, s.uc6}
+	for family, conns := range sockets {
+		others := sockets[1-family]
+		for i, conn := range conns {
+			var other batching.Conn
+			if len(others) != 0 {
+				other = others[min(len(others)-1, i)]
+			}
+			go s.packetReadLoop(conn, other, family)
 		}
-		s.wg.Add(1)
-		go s.packetReadLoop(uc, other, true)
-	}
-	for i, uc := range s.uc6 {
-		var other batching.Conn
-		if len(s.uc4) > 0 {
-			other = s.uc4[min(len(s.uc4)-1, i)]
-		}
-		s.wg.Add(1)
-		go s.packetReadLoop(uc, other, false)
 	}
 }
 
 func (s *Server) addrDiscoveryLoop() {
-	defer s.wg.Done()
 	timer := time.NewTimer(0) // fire immediately
 	defer timer.Stop()
 
 	getAddrPorts := func() ([]netip.AddrPort, error) {
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-
-		var addrPorts set.Set[netip.AddrPort]
-		addrPorts.Make()
+		addrPorts := set.Set[netip.AddrPort]{}
 
 		// get local addresses
 		ips, _, err := netmon.LocalAddresses()
 		if err != nil {
 			return nil, err
 		}
-		for _, ip := range ips {
-			if ip.IsValid() {
+		cloudIPs, _ := s.cloudInfo.GetPublicIPs(s.ctx)
+		for _, addresses := range [][]netip.Addr{ips, cloudIPs} {
+			for _, ip := range addresses {
 				if ip.Is4() {
 					addrPorts.Add(netip.AddrPortFrom(ip, s.uc4Port))
-				} else {
+				} else if ip.Is6() && s.uc6Port != 0 {
 					addrPorts.Add(netip.AddrPortFrom(ip, s.uc6Port))
 				}
 			}
 		}
-
-		// Get cloud metadata service addresses.
-		// TODO(illotum) Same is done within magicsock, consider caching within cloudInfo
-		cloudIPs, err := s.cloudInfo.GetPublicIPs(ctx)
-		if err == nil { // Not handling the err, GetPublicIPs already printed to log.
-			for _, ip := range cloudIPs {
-				if ip.IsValid() {
-					if ip.Is4() {
-						addrPorts.Add(netip.AddrPortFrom(ip, s.uc4Port))
-					} else {
-						addrPorts.Add(netip.AddrPortFrom(ip, s.uc6Port))
-					}
-				}
-			}
-		}
-
 		dm := s.getDERPMap()
 		if dm == nil {
 			// We don't have a DERPMap which is required to dynamically
@@ -536,22 +484,18 @@ func (s *Server) addrDiscoveryLoop() {
 		}
 
 		// get addrPorts as visible from DERP
-		rep, err := s.netChecker.GetReport(ctx, dm, &netcheck.GetReportOpts{
+		rep, err := s.netChecker.GetReport(s.ctx, dm, &netcheck.GetReportOpts{
 			OnlySTUN: true,
 		})
 		if err != nil {
 			return nil, err
 		}
-		// Add STUN-discovered endpoints with their observed ports.
 		v4Addrs, v6Addrs := rep.GetGlobalAddrs()
-		for _, addr := range v4Addrs {
-			if addr.IsValid() {
-				addrPorts.Add(addr)
-			}
-		}
-		for _, addr := range v6Addrs {
-			if addr.IsValid() {
-				addrPorts.Add(addr)
+		for _, addresses := range [][]netip.AddrPort{v4Addrs, v6Addrs} {
+			for _, addr := range addresses {
+				if addr.IsValid() {
+					addrPorts.Add(addr)
+				}
 			}
 		}
 
@@ -574,16 +518,18 @@ func (s *Server) addrDiscoveryLoop() {
 			// Mirror magicsock behavior for duration between STUN. We consider
 			// 30s a min bound for NAT timeout.
 			timer.Reset(tstime.RandomDurationBetween(20*time.Second, 26*time.Second))
-			// TODO(illotum) Pass in context bound to the [s.closeCh] lifetime,
-			// and do not block on getAddrPorts IO.
 			addrPorts, err := getAddrPorts()
 			if err != nil {
+				if s.ctx.Err() != nil {
+					return
+				}
 				s.logf("error discovering IP:port candidates: %v", err)
+				continue
 			}
 			s.mu.Lock()
 			s.dynamicAddrPorts = addrPorts
 			s.mu.Unlock()
-		case <-s.closeCh:
+		case <-s.ctx.Done():
 			return
 		}
 	}
@@ -674,7 +620,7 @@ func trySetSOMark(logf logger.Logf, netMon *netmon.Monitor, network, address str
 //
 // desiredPort may be zero, in which case port selection is left up to the host
 // networking stack.
-// If more than one udp4 socket was bound udp6 reuses the same port number.
+// IPv6 reuses the IPv4 port.
 //
 // TODO: make these "re-bindable" in similar fashion to magicsock as a means to
 // deal with EDR software closing them. http://go/corp/30118. We could re-use
@@ -719,9 +665,7 @@ func (s *Server) bindSockets(desiredPort uint16) error {
 		}
 		if network == "udp4" {
 			s.uc4, s.uc4Port = bcs, boundPort
-			if len(pconns) > 1 {
-				desiredPort = boundPort
-			}
+			desiredPort = boundPort
 		} else {
 			s.uc6, s.uc6Port = bcs, boundPort
 		}
@@ -742,7 +686,7 @@ func (s *Server) Close() error {
 		for _, uc6 := range s.uc6 {
 			uc6.Close()
 		}
-		close(s.closeCh)
+		s.cancel()
 		s.wg.Wait()
 		// s.mu must not be held while s.wg.Wait'ing, otherwise we can
 		// deadlock. The goroutines we are waiting on to return can also
@@ -750,6 +694,7 @@ func (s *Server) Close() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		for _, e := range s.serverEndpointByDisco {
+			s.metrics.updateEndpoint(e.stateLocked(), endpointClosed)
 			if e.flow != nil {
 				e.flow.Close()
 			}
@@ -758,8 +703,8 @@ func (s *Server) Close() error {
 		s.serverEndpointByVNI.Clear()
 		clear(s.serverEndpointByDisco)
 		s.closed = true
+		s.netMon.Close()
 		s.bus.Close()
-		deregisterMetrics()
 	})
 	return nil
 }
@@ -779,14 +724,13 @@ func (s *Server) endpointGC(bindLifetime, steadyStateLifetime time.Duration) {
 }
 
 func (s *Server) endpointGCLoop() {
-	defer s.wg.Done()
 	ticker := time.NewTicker(s.bindLifetime)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
 			s.endpointGC(s.bindLifetime, s.steadyStateLifetime)
-		case <-s.closeCh:
+		case <-s.ctx.Done():
 			return
 		}
 	}
@@ -830,7 +774,7 @@ func (s *Server) handlePacket(from netip.AddrPort, b []byte) (write []byte, to n
 		}
 		msg := b[packet.GeneveFixedHeaderLength:]
 		secrets := s.getMACSecrets(now)
-		write, to = e.handleSealedDiscoControlMsg(from, msg, e.serverDisco, secrets, now, s.metrics)
+		write, to = e.handleSealedDiscoControlMsg(from, msg, secrets, now, s.metrics)
 		isDataPacket = false
 		return
 	}
@@ -842,31 +786,20 @@ func (s *Server) handlePacket(from netip.AddrPort, b []byte) (write []byte, to n
 func (s *Server) getMACSecrets(now mono.Time) views.Slice[[blake2s.Size]byte] {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.maybeRotateMACSecretLocked(now)
+
+	if s.macSecretRotatedAt.IsZero() || now.Sub(s.macSecretRotatedAt) >= macSecretRotationInterval {
+		secrets := make([][blake2s.Size]byte, 1, 2)
+		rand.Read(secrets[0][:])
+		if s.macSecrets.Len() != 0 {
+			secrets = append(secrets, s.macSecrets.At(0))
+		}
+		s.macSecrets = views.SliceOf(secrets)
+		s.macSecretRotatedAt = now
+	}
 	return s.macSecrets
 }
 
-func (s *Server) maybeRotateMACSecretLocked(now mono.Time) {
-	if !s.macSecretRotatedAt.IsZero() && now.Sub(s.macSecretRotatedAt) < macSecretRotationInterval {
-		return
-	}
-	secrets := s.macSecrets.AsSlice()
-	switch len(secrets) {
-	case 0:
-		secrets = make([][blake2s.Size]byte, 1, 2)
-	case 1:
-		secrets = append(secrets, [blake2s.Size]byte{})
-		fallthrough
-	case 2:
-		secrets[1] = secrets[0]
-	}
-	rand.Read(secrets[0][:])
-	s.macSecretRotatedAt = now
-	s.macSecrets = views.SliceOf(secrets)
-	return
-}
-
-func (s *Server) packetReadLoop(readFromSocket, otherSocket batching.Conn, readFromSocketIsIPv4 bool) {
+func (s *Server) packetReadLoop(readFromSocket, otherSocket batching.Conn, in int) {
 	defer func() {
 		// We intentionally close the [Server] if we encounter a socket read
 		// error below, at least until socket "re-binding" is implemented as
@@ -893,17 +826,14 @@ func (s *Server) packetReadLoop(readFromSocket, otherSocket batching.Conn, readF
 		// handlers.
 		n, err := readFromSocket.ReadBatch(slab, packets)
 		if err != nil {
-			s.logf("error reading from socket(%v): %v", readFromSocket.LocalAddr(), err)
+			if !errors.Is(err, net.ErrClosed) {
+				s.logf("error reading from socket(%v): %v", readFromSocket.LocalAddr(), err)
+			}
 			return
 		}
 
 		// Aggregate counts for the packet batch before writing metrics.
-		forwardedByOutAF := struct {
-			bytes4   int64
-			packets4 int64
-			bytes6   int64
-			packets6 int64
-		}{}
+		var forwarded [2]struct{ bytes, packets int64 }
 		for _, packet := range packets[:n] {
 			if packet.Size == 0 {
 				continue
@@ -914,13 +844,12 @@ func (s *Server) packetReadLoop(readFromSocket, otherSocket batching.Conn, readF
 				continue
 			}
 			if isDataPacket {
+				out := udp6
 				if to.Addr().Is4() {
-					forwardedByOutAF.bytes4 += int64(len(write))
-					forwardedByOutAF.packets4++
-				} else {
-					forwardedByOutAF.bytes6 += int64(len(write))
-					forwardedByOutAF.packets6++
+					out = udp4
 				}
+				forwarded[out].bytes += int64(len(write))
+				forwarded[out].packets++
 			}
 			if packet.Source.Addr().Is4() == to.Addr().Is4() || otherSocket != nil {
 				buffs, ok := writeBuffsByDest[to]
@@ -945,7 +874,7 @@ func (s *Server) packetReadLoop(readFromSocket, otherSocket batching.Conn, readF
 			// families are matching we tx on the same socket the packet was
 			// received, otherwise we use the "other" socket. [Server] makes no
 			// use of dual-stack sockets.
-			if dest.Addr().Is4() == readFromSocketIsIPv4 {
+			if dest.Addr().Is4() == (in == udp4) {
 				readFromSocket.WriteBatchTo(buffs, dest, packet.GeneveHeader{}, 0)
 			} else {
 				otherSocket.WriteBatchTo(buffs, dest, packet.GeneveHeader{}, 0)
@@ -953,8 +882,15 @@ func (s *Server) packetReadLoop(readFromSocket, otherSocket batching.Conn, readF
 			delete(writeBuffsByDest, dest)
 		}
 
-		s.metrics.countForwarded(readFromSocketIsIPv4, true, forwardedByOutAF.bytes4, forwardedByOutAF.packets4)
-		s.metrics.countForwarded(readFromSocketIsIPv4, false, forwardedByOutAF.bytes6, forwardedByOutAF.packets6)
+		for out, count := range forwarded {
+			if count.packets == 0 {
+				continue
+			}
+			s.metrics.forwarded[in][out].packets.Add(count.packets)
+			s.metrics.forwarded[in][out].bytes.Add(count.bytes)
+			clientForwarded[in][out].packets.Add(count.packets)
+			clientForwarded[in][out].bytes.Add(count.bytes)
+		}
 	}
 }
 
@@ -1008,6 +944,9 @@ func (s *Server) allocateEndpoint(pair key.SortedPairOfDiscoPublic, nodes [2]key
 		return endpoint.ServerEndpoint{}, ErrServerClosed
 	}
 
+	if gate == nil {
+		return endpoint.ServerEndpoint{}, errors.New("missing relay gate")
+	}
 	discoA, discoB := pair.Get()[0], pair.Get()[1]
 	if discoA.IsZero() || discoB.IsZero() {
 		// DiscoPrivate.Shared, called below for each client key, rejects
@@ -1027,7 +966,7 @@ func (s *Server) allocateEndpoint(pair key.SortedPairOfDiscoPublic, nodes [2]key
 		return endpoint.ServerEndpoint{}, ErrServerNotReady{RetryAfter: endpoint.ServerRetryAfter}
 	}
 
-	if discoA.Compare(public) == 0 || discoB.Compare(public) == 0 {
+	if discoA == public || discoB == public {
 		return endpoint.ServerEndpoint{}, fmt.Errorf("client disco equals server disco: %s", public.ShortString())
 	}
 
@@ -1043,55 +982,35 @@ func (s *Server) allocateEndpoint(pair key.SortedPairOfDiscoPublic, nodes [2]key
 		ok = false
 	}
 
-	if ok {
-		// Return the existing allocation. Clients can resolve duplicate
-		// [endpoint.ServerEndpoint]'s via [endpoint.ServerEndpoint.LamportID].
-		//
-		// TODO: consider ServerEndpoint.BindLifetime -= time.Now()-e.allocatedAt
-		// to give the client a more accurate picture of the bind window.
-		return endpoint.ServerEndpoint{
-			ServerDisco: public,
-			// Returning the "latest" addrPorts for an existing allocation is
-			// the simple choice. It may not be the best depending on client
-			// behaviors and endpoint state (bound or not). We might want to
-			// consider storing them (maybe interning) in the [*serverEndpoint]
-			// at allocation time.
-			ClientDisco:         pair.Get(),
-			AddrPorts:           append(static.AsSlice(), s.dynamicAddrPorts...),
-			VNI:                 e.vni,
-			LamportID:           e.lamportID,
-			BindLifetime:        tstime.GoDuration{Duration: s.bindLifetime},
-			SteadyStateLifetime: tstime.GoDuration{Duration: s.steadyStateLifetime},
-		}, nil
+	if !ok {
+		vni, err := s.getNextVNILocked()
+		if err != nil {
+			return endpoint.ServerEndpoint{}, err
+		}
+
+		s.lamportID++
+		e = &serverEndpoint{
+			serverDisco:  public,
+			discoPubKeys: pair,
+			nodes:        nodes,
+			gate:         gate,
+			lamportID:    s.lamportID,
+			allocatedAt:  mono.Now(),
+			vni:          vni,
+		}
+		e.discoSharedSecrets[0] = disco.Shared(e.discoPubKeys.Get()[0])
+		e.discoSharedSecrets[1] = disco.Shared(e.discoPubKeys.Get()[1])
+
+		s.serverEndpointByDisco[id] = e
+		s.serverEndpointByVNI.Store(e.vni, e)
+
+		s.logf("allocated endpoint vni=%d lamportID=%d disco[0]=%v disco[1]=%v", e.vni, e.lamportID, pair.Get()[0].ShortString(), pair.Get()[1].ShortString())
+		s.metrics.updateEndpoint(endpointClosed, endpointConnecting)
 	}
-
-	vni, err := s.getNextVNILocked()
-	if err != nil {
-		return endpoint.ServerEndpoint{}, err
-	}
-
-	s.lamportID++
-	e = &serverEndpoint{
-		serverDisco:  public,
-		discoPubKeys: pair,
-		nodes:        nodes,
-		gate:         gate,
-		lamportID:    s.lamportID,
-		allocatedAt:  mono.Now(),
-		vni:          vni,
-	}
-	e.discoSharedSecrets[0] = disco.Shared(e.discoPubKeys.Get()[0])
-	e.discoSharedSecrets[1] = disco.Shared(e.discoPubKeys.Get()[1])
-
-	s.serverEndpointByDisco[id] = e
-	s.serverEndpointByVNI.Store(e.vni, e)
-
-	s.logf("allocated endpoint vni=%d lamportID=%d disco[0]=%v disco[1]=%v", e.vni, e.lamportID, pair.Get()[0].ShortString(), pair.Get()[1].ShortString())
-	s.metrics.updateEndpoint(endpointClosed, endpointConnecting)
 	return endpoint.ServerEndpoint{
 		ServerDisco:         public,
 		ClientDisco:         pair.Get(),
-		AddrPorts:           append(static.AsSlice(), s.dynamicAddrPorts...),
+		AddrPorts:           slices.Concat(static.AsSlice(), s.dynamicAddrPorts),
 		VNI:                 e.vni,
 		LamportID:           e.lamportID,
 		BindLifetime:        tstime.GoDuration{Duration: s.bindLifetime},

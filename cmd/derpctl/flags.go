@@ -16,7 +16,7 @@ import (
 )
 
 func bindWorkerFlags(fs *pflag.FlagSet, c *core.WorkerConfig) {
-	fs.BoolVar(&c.AllowVerifiedUnregistered, "allow-verified-unregistered", false, "allow verified DERP nodes without registration or user quota (requires a verifier)")
+	fs.BoolVar(&c.Admin.AllowVerifiedUnregistered, "allow-verified-unregistered", false, "allow verified DERP nodes without registration or user quota (requires a verifier)")
 	fs.BoolVar(&c.VerifyClients, "verify-clients", false, "verify DERP node keys with local tailscaled")
 	fs.StringVar(&c.VerifyClientURL, "verify-client-url", "", "HTTP(S) DERP admission controller (errors deny access)")
 	fs.StringVar(&c.STUNListen, "stun-listen", ":3478", "STUN UDP listen address (empty disables STUN)")
@@ -47,7 +47,7 @@ type field struct {
 
 type queryField struct{ Flag, Usage string }
 
-func applyEnv(fs *pflag.FlagSet, prefixes ...string) error {
+func applyEnv(fs *pflag.FlagSet, prefix string) error {
 	var errs []error
 
 	fs.VisitAll(func(f *pflag.Flag) {
@@ -55,12 +55,8 @@ func applyEnv(fs *pflag.FlagSet, prefixes ...string) error {
 			return
 		}
 
-		for _, prefix := range prefixes {
-			if v, ok := os.LookupEnv(prefix + strings.ToUpper(strings.ReplaceAll(f.Name, "-", "_"))); ok {
-				errs = append(errs, fs.Set(f.Name, v))
-
-				return
-			}
+		if v, ok := os.LookupEnv(prefix + strings.ToUpper(strings.ReplaceAll(f.Name, "-", "_"))); ok {
+			errs = append(errs, fs.Set(f.Name, v))
 		}
 	})
 
@@ -76,8 +72,6 @@ func bindFields(cmd *cobra.Command, fields []field) {
 			fs.Int64(f.Flag, 0, f.Usage)
 		case "bool":
 			fs.Bool(f.Flag, false, f.Usage)
-		case "strings", "ids":
-			fs.StringSlice(f.Flag, nil, f.Usage)
 		default:
 			fs.String(f.Flag, "", f.Usage)
 		}
@@ -89,7 +83,8 @@ func collectFields(cmd *cobra.Command, fields []field) (map[string]any, error) {
 	body := map[string]any{}
 
 	for _, f := range fields {
-		if !fs.Lookup(f.Flag).Changed {
+		flag := fs.Lookup(f.Flag)
+		if !flag.Changed {
 			continue
 		}
 
@@ -108,32 +103,8 @@ func collectFields(cmd *cobra.Command, fields []field) (map[string]any, error) {
 			}
 
 			body[f.Key] = v
-		case "strings":
-			v, err := fs.GetStringSlice(f.Flag)
-			if err != nil {
-				return nil, err
-			}
-
-			body[f.Key] = v
-		case "ids":
-			items, err := fs.GetStringSlice(f.Flag)
-			if err != nil {
-				return nil, err
-			}
-
-			ids := make([]uint64, len(items))
-			for i, item := range items {
-				id, err := strconv.ParseUint(strings.TrimSpace(item), 10, 64)
-				if err != nil {
-					return nil, fmt.Errorf("--%s: %w", f.Flag, err)
-				}
-
-				ids[i] = id
-			}
-
-			body[f.Key] = ids
 		case "id":
-			raw := fs.Lookup(f.Flag).Value.String()
+			raw := flag.Value.String()
 			if raw == "" || raw == "none" {
 				body[f.Key] = nil
 
@@ -147,7 +118,7 @@ func collectFields(cmd *cobra.Command, fields []field) (map[string]any, error) {
 
 			body[f.Key] = id
 		case "time":
-			raw := fs.Lookup(f.Flag).Value.String()
+			raw := flag.Value.String()
 			if raw == "" || raw == "none" || raw == "never" {
 				body[f.Key] = nil
 
@@ -167,7 +138,7 @@ func collectFields(cmd *cobra.Command, fields []field) (map[string]any, error) {
 
 			body[f.Key] = t.UTC()
 		default:
-			body[f.Key] = fs.Lookup(f.Flag).Value.String()
+			body[f.Key] = flag.Value.String()
 		}
 	}
 

@@ -3,7 +3,6 @@ package stats
 import (
 	"crypto/rand"
 	"strconv"
-	"time"
 
 	"github.com/Sn0wo2/derpctl/internal/storage"
 	"github.com/Sn0wo2/derpctl/internal/wire"
@@ -19,20 +18,6 @@ type Meta struct {
 	Value string
 }
 
-type Record struct {
-	Transport string `json:"transport,omitempty"`
-	Seq       int64  `gorm:"primaryKey;autoIncrement:false"`
-	Kind      string
-	At        time.Time
-	NodeKey   string
-	Up        int64
-	Down      int64
-	ConnID    string
-	Remote    string
-	StartedAt *time.Time
-	Reason    string
-}
-
 type Ledger struct {
 	database *gorm.DB
 	StreamID string
@@ -44,7 +29,7 @@ func OpenLedger(app *nodus.Context, path string) (*Ledger, error) {
 		return nil, err
 	}
 
-	if err = database.AutoMigrate(&Record{}, &Meta{}); err != nil {
+	if err = database.AutoMigrate(&wire.Record{}, &Meta{}); err != nil {
 		return nil, err
 	}
 
@@ -84,13 +69,11 @@ func (l *Ledger) Append(recs []wire.Record) error {
 			}
 		}
 
-		rows := make([]Record, len(recs))
 		for i := range recs {
 			recs[i].Seq = next + int64(i)
-			rows[i] = Record(recs[i])
 		}
 
-		if err := tx.CreateInBatches(rows, 200).Error; err != nil {
+		if err := tx.CreateInBatches(recs, 200).Error; err != nil {
 			return err
 		}
 
@@ -99,19 +82,13 @@ func (l *Ledger) Append(recs []wire.Record) error {
 }
 
 func (l *Ledger) Read(limit int) ([]wire.Record, error) {
-	var rows []Record
-	if err := l.database.Order("seq").Limit(limit).Find(&rows).Error; err != nil {
-		return nil, err
-	}
+	var rows []wire.Record
 
-	out := make([]wire.Record, len(rows))
-	for i := range rows {
-		out[i] = wire.Record(rows[i])
-	}
+	err := l.database.Order("seq").Limit(limit).Find(&rows).Error
 
-	return out, nil
+	return rows, err
 }
 
 func (l *Ledger) Ack(seq int64) error {
-	return l.database.Where("seq <= ?", seq).Delete(&Record{}).Error
+	return l.database.Where("seq <= ?", seq).Delete(&wire.Record{}).Error
 }

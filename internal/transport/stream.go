@@ -23,23 +23,15 @@ func (c *Stream) Read(p []byte) (int, error) {
 	n, connErr := c.Conn.Read(p)
 	c.Up.Add(int64(n))
 
-	var limitErr error
-
 	if l := c.Limits.Load(); l != nil {
 		for left := n; left > 0; {
 			size := min(left, maxChunk)
 			if err := l.up.Wait(c.Context, &c.readDeadline, size); err != nil {
-				limitErr = err
-
-				break
+				return n, err
 			}
 
 			left -= size
 		}
-	}
-
-	if limitErr != nil {
-		return n, limitErr
 	}
 
 	return n, connErr

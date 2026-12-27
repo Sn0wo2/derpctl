@@ -15,7 +15,6 @@ import (
 	"github.com/Sn0wo2/derpctl/internal/dispatch"
 	"github.com/Sn0wo2/derpctl/internal/inbound"
 	"github.com/Sn0wo2/derpctl/internal/outbound"
-	"github.com/Sn0wo2/derpctl/internal/router"
 	"github.com/Sn0wo2/derpctl/internal/stats"
 	"github.com/Sn0wo2/derpctl/internal/wire"
 	"github.com/Sn0wo2/udprelay"
@@ -28,7 +27,6 @@ import (
 type WorkerConfig struct {
 	inbound.Config
 	Admin                             AdminConfig
-	AllowVerifiedUnregistered         bool
 	DataDir, RelayConfigPath, Version string
 }
 
@@ -41,13 +39,11 @@ var DefaultWorkerConfig = inbound.Config{
 }
 
 type Worker struct {
-	db       *gorm.DB
-	engine   *control.Engine
-	cfg      WorkerConfig
-	info     wire.WorkerInfo
-	router   *router.Router
-	dispatch *dispatch.Dispatcher
-	ledger   *stats.Ledger
+	db     *gorm.DB
+	engine *control.Engine
+	cfg    WorkerConfig
+	info   wire.WorkerInfo
+	ledger *stats.Ledger
 	inbound.Server
 	Relays []outbound.RelayConfig
 }
@@ -57,7 +53,7 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 		return nil, errors.New("data dir is required")
 	}
 
-	if cfg.AllowVerifiedUnregistered && !cfg.VerifyClients && cfg.VerifyClientURL == "" {
+	if cfg.Admin.AllowVerifiedUnregistered && !cfg.VerifyClients && cfg.VerifyClientURL == "" {
 		return nil, errors.New("allow-verified-unregistered requires verify-clients or verify-client-url")
 	}
 
@@ -78,7 +74,16 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 		cfg.Admin.DB = "sqlite://" + filepath.Join(cfg.DataDir, "derpctl.db")
 	}
 
-	cfg.DataDir = filepath.Join(cfg.DataDir, "worker")
+	stateDir := filepath.Join(cfg.DataDir, "worker")
+	if _, err := os.Stat(filepath.Join(stateDir, "derp.key")); errors.Is(err, fs.ErrNotExist) {
+		if _, err := os.Stat(filepath.Join(cfg.DataDir, "derp.key")); err == nil {
+			stateDir = cfg.DataDir
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+	}
+
+	cfg.DataDir = stateDir
 
 	relays, err := outbound.LoadRelays(cfg.RelayConfigPath, cfg.DataDir)
 	if err != nil {
@@ -134,17 +139,12 @@ func (w *Worker) Enable(app *nodus.Context) error {
 		return err
 	}
 
-	w.router = router.New(app.Active, func() bool { return w.dispatch.Blocked() })
-	w.router.AllowVerifiedUnregistered = w.cfg.AllowVerifiedUnregistered
-
-	w.dispatch = dispatch.New(app, w.ledger, w.router)
+	w.Server = inbound.Server{Config: w.cfg.Config, Dispatcher: dispatch.New(app, w.ledger)}
 	if err := w.StartAdmin(app); err != nil {
 		return err
 	}
 
-	w.Server = inbound.Server{Config: w.cfg.Config, Dispatcher: w.dispatch}
-
-	if err := outbound.StartRelays(app, w.cfg.DataDir, w.Relays, func(id uint) udprelay.Gate { return dispatch.RelayGate{Dispatcher: w.dispatch, UserID: id} }); err != nil {
+	if err := outbound.StartRelays(app, w.cfg.DataDir, w.Relays, func(id uint) udprelay.Gate { return dispatch.RelayGate{Dispatcher: w.Dispatcher, UserID: id} }); err != nil {
 		return err
 	}
 

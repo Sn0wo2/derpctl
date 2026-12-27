@@ -1,13 +1,11 @@
 package dispatch
 
 import (
-	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/Sn0wo2/caelum"
-	"github.com/Sn0wo2/derpctl/internal/router"
 	"github.com/Sn0wo2/derpctl/internal/stats"
 	"github.com/Sn0wo2/derpctl/internal/transport"
 	"github.com/Sn0wo2/derpctl/internal/wire"
@@ -16,7 +14,9 @@ import (
 
 type Dispatcher struct {
 	app           *nodus.Context
-	router        *router.Router
+	policy        Policy
+	limits        map[string]*transport.Limits
+	revision      int64
 	ledger        *stats.Ledger
 	flushMu       sync.Mutex
 	pending       []wire.Record
@@ -25,44 +25,24 @@ type Dispatcher struct {
 	conns         map[string]*transport.Session
 }
 
-func New(app *nodus.Context, ledger *stats.Ledger, r *router.Router) *Dispatcher {
-	return &Dispatcher{app: app, ledger: ledger, router: r, conns: map[string]*transport.Session{}}
+func New(app *nodus.Context, ledger *stats.Ledger) *Dispatcher {
+	return &Dispatcher{app: app, ledger: ledger, limits: map[string]*transport.Limits{}, conns: map[string]*transport.Session{}}
 }
 
-func (d *Dispatcher) Blocked() bool { return d.ledgerBlocked.Load() }
-
-func (d *Dispatcher) Pending() int {
-	d.flushMu.Lock()
-	defer d.flushMu.Unlock()
-
-	return len(d.pending)
-}
-
-func (d *Dispatcher) SnapshotConns() map[string]*transport.Session {
+func (d *Dispatcher) Revision() int64 {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	return maps.Clone(d.conns)
+	return d.revision
 }
 
-func (d *Dispatcher) Kick(c *transport.Session, reason string) {
-	if c.Reason.CompareAndSwap(nil, &reason) {
-		go c.Stop()
+func (d *Dispatcher) Shutdown() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	for _, c := range d.conns {
+		c.Kick("shutdown")
 	}
-}
-
-func (d *Dispatcher) Admit(c *transport.Session, nodeKey string) bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
-	return d.router.Authorize(c, nodeKey, time.Now())
-}
-
-func (d *Dispatcher) UpdatePolicy(p wire.Policy) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
-	d.router.Update(p, d.conns, d.Kick)
 }
 
 func (d *Dispatcher) Register(c *transport.Session) bool {
@@ -78,15 +58,16 @@ func (d *Dispatcher) Register(c *transport.Session) bool {
 	return true
 }
 
-func (d *Dispatcher) LiveConns() []wire.Conn {
+func (d *Dispatcher) LiveConns(workerID uint) []wire.LiveConn {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	conns := make([]wire.Conn, 0, len(d.conns))
+	conns := make([]wire.LiveConn, 0, len(d.conns))
 	for _, c := range d.conns {
 		if c.Key != "" {
-			conns = append(conns, wire.Conn{
-				ID: c.ID, NodeKey: c.Key, Remote: c.Remote, Transport: c.Transport,
+			conns = append(conns, wire.LiveConn{
+				WorkerID: workerID,
+				ID:       c.ID, NodeKey: c.Key, Remote: c.Remote, Transport: c.Transport,
 				StartedAt: c.Started, Up: c.Up.Load(), Down: c.Down.Load(),
 			})
 		}
@@ -100,20 +81,20 @@ func (d *Dispatcher) Sweep(now time.Time) {
 	defer d.mu.Unlock()
 
 	for _, c := range d.conns {
-		if d.router.Expired(c, now) {
-			d.Kick(c, "expired")
+		if expiry := c.Expiry.Load(); expiry != nil && !now.Before(*expiry) {
+			c.Kick("expired")
 		}
 	}
 }
 
-func (d *Dispatcher) Flush() {
+func (d *Dispatcher) Flush() int {
 	d.flushMu.Lock()
 	defer d.flushMu.Unlock()
 
 	d.appendPendingLocked()
 
 	if len(d.pending) != 0 {
-		return
+		return len(d.pending)
 	}
 
 	d.mu.Lock()
@@ -127,6 +108,8 @@ func (d *Dispatcher) Flush() {
 	d.mu.Unlock()
 
 	d.appendPendingLocked()
+
+	return len(d.pending)
 }
 
 func (d *Dispatcher) Finish(sessions ...*transport.Session) {

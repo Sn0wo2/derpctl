@@ -2,12 +2,10 @@ package devices
 
 import (
 	"cmp"
-	"errors"
 	"fmt"
 	"net/http"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/Sn0wo2/derpctl/internal/common"
 	"github.com/Sn0wo2/derpctl/internal/control/api/apply"
@@ -50,11 +48,6 @@ func Register(g *echo.Group, views view.View) {
 		entries := make([]entry, 0, len(in.Devices))
 		listed := make(set.Set[string], len(in.Devices))
 		present := make(set.Set[string], len(in.Devices))
-		warn := func(format string, args ...any) {
-			if len(res.Warnings) < 50 {
-				res.Warnings = append(res.Warnings, fmt.Sprintf(format, args...))
-			}
-		}
 
 		for _, d := range in.Devices {
 			key, err := common.NormalizeNodeKey(d.NodeKey)
@@ -83,143 +76,146 @@ func Register(g *echo.Group, views view.View) {
 			entries = append(entries, entry{key: key, user: user, name: strings.TrimSpace(d.Name), note: d.Note})
 		}
 
-		var active int64
-		if err := views.DB.Model(&storage.Device{}).Where("COALESCE(o_auth_node, '') = '' AND source = ? AND active = ?", in.Source, true).Count(&active).Error; err != nil {
-			return err
-		}
-
-		if len(in.Devices) > 0 && len(entries) == 0 && active > 0 {
-			return httpx.Invalid("no usable devices in the request, refusing to deactivate %d active %q devices", active, in.Source)
-		}
-
 		err := views.DB.Transaction(func(tx *gorm.DB) error {
-			users := make(map[string]uint, len(entries))
-			for _, e := range entries {
-				var d storage.Device
+			keys := make([]string, len(entries))
 
-				lookup := tx.Where("node_key = ?", e.key).First(&d).Error
-				switch {
-				case lookup != nil && !errors.Is(lookup, gorm.ErrRecordNotFound):
-					return lookup
-				case lookup == nil && (d.OAuthNode != "" || d.Source != in.Source):
-					res.Conflicts++
-					msg := fmt.Sprintf("device %s already belongs to source %q (#%d)", e.key, d.Source, d.ID)
-					warn("%s", msg)
-					res.Results = append(res.Results, wire.SyncDeviceResult{NodeKey: e.key, Status: "conflict", Error: msg})
-
-					continue
-				}
-
-				userID, ok := users[e.user]
-				if !ok {
-					var u storage.User
-
-					err := tx.Where("name = ?", e.user).First(&u).Error
-					switch {
-					case errors.Is(err, gorm.ErrRecordNotFound):
-						limits := storage.Limits{}.WithDefaults()
-
-						u = storage.User{
-							Name:             e.user,
-							Source:           in.Source,
-							Limits:           limits,
-							QuotaPeriodStart: storage.PeriodStart(limits.QuotaReset, limits.QuotaResetDay, time.Now()),
-						}
-						if err := tx.Create(&u).Error; err != nil {
-							return err
-						}
-
-						res.UsersCreated++
-					case err != nil:
-						return err
-					}
-
-					users[e.user] = u.ID
-					userID = u.ID
-				}
-
-				switch {
-				case errors.Is(lookup, gorm.ErrRecordNotFound):
-					d = storage.Device{
-						UserID:  &userID,
-						Name:    cmp.Or(e.name, e.key),
-						NodeKey: e.key,
-						Note:    e.note,
-						Source:  in.Source,
-						Active:  true,
-						Limits:  storage.Limits{}.WithDefaults(),
-					}
-					if err := tx.Create(&d).Error; err != nil {
-						return err
-					}
-
-					res.DevicesCreated++
-					res.Results = append(res.Results, wire.SyncDeviceResult{NodeKey: e.key, Status: "created"})
-				default:
-					updated, reactivated := false, false
-					if e.name != "" && d.Name != e.name {
-						d.Name, updated = e.name, true
-					}
-
-					if d.UserID == nil || *d.UserID != userID {
-						d.UserID, updated = &userID, true
-					}
-
-					if !d.Active {
-						d.Active, reactivated = true, true
-					}
-
-					status := "unchanged"
-
-					switch {
-					case reactivated:
-						status = "reactivated"
-						res.DevicesReactivated++
-					case updated:
-						status = "updated"
-						res.DevicesUpdated++
-					default:
-						res.DevicesUnchanged++
-					}
-
-					if updated || reactivated {
-						if err := tx.Model(&d).Select("Name", "UserID", "Active").Updates(&d).Error; err != nil {
-							return err
-						}
-					}
-
-					res.Results = append(res.Results, wire.SyncDeviceResult{NodeKey: e.key, Status: status})
-				}
+			names := make([]string, len(entries))
+			for i, e := range entries {
+				keys[i], names[i] = e.key, e.user
 			}
 
-			var activeNow int64
-			if err := tx.Model(&storage.Device{}).Where("COALESCE(o_auth_node, '') = '' AND source = ? AND active = ?", in.Source, true).Count(&activeNow).Error; err != nil {
+			devices, err := storage.FindIn[storage.Device](tx, "node_key", keys, "id", "node_key", "source", "o_auth_node", "user_id", "name", "active")
+			if err != nil {
 				return err
 			}
 
-			if accepted := len(entries) - res.Conflicts; in.DeactivateMissing && len(in.Devices) > 0 && accepted == 0 && activeNow > 0 {
-				return httpx.Invalid("no accepted devices in the request, refusing to deactivate %d active %q devices", activeNow, in.Source)
+			byKey := make(map[string]*storage.Device, len(devices))
+			for i := range devices {
+				byKey[devices[i].NodeKey] = &devices[i]
 			}
 
-			if in.DeactivateMissing {
-				var stale []storage.Device
-				if err := tx.Where("COALESCE(o_auth_node, '') = '' AND source = ? AND active = ?", in.Source, true).Find(&stale).Error; err != nil {
+			users, err := storage.FindIn[storage.User](tx, "name", names, "id", "name")
+			if err != nil {
+				return err
+			}
+
+			ids := make(map[string]uint, len(users))
+			for _, u := range users {
+				if id := ids[u.Name]; id == 0 || u.ID < id {
+					ids[u.Name] = u.ID
+				}
+			}
+
+			var newUsers []storage.User
+
+			conflict := func(d *storage.Device) bool {
+				return d != nil && (d.OAuthNode != "" || d.Source != in.Source)
+			}
+			for _, e := range entries {
+				if conflict(byKey[e.key]) {
+					continue
+				}
+
+				if _, exists := ids[e.user]; !exists {
+					ids[e.user] = 0
+					newUsers = append(newUsers, storage.User{Name: e.user, Source: in.Source, Limits: storage.Limits{}.WithDefaults()})
+				}
+			}
+
+			if err := tx.CreateInBatches(newUsers, 100).Error; err != nil {
+				return err
+			}
+
+			res.UsersCreated = len(newUsers)
+			for _, u := range newUsers {
+				ids[u.Name] = u.ID
+			}
+
+			var newDevices []storage.Device
+
+			for _, e := range entries {
+				d, userID := byKey[e.key], ids[e.user]
+
+				result := wire.SyncDeviceResult{NodeKey: e.key}
+				switch {
+				case d == nil:
+					newDevices = append(newDevices, storage.Device{
+						UserID: &userID, Name: cmp.Or(e.name, e.key), NodeKey: e.key,
+						Note: e.note, Source: in.Source, Active: true, Limits: storage.Limits{}.WithDefaults(),
+					})
+					result.Status = "created"
+					res.DevicesCreated++
+				case conflict(d):
+					result.Status = "conflict"
+					result.Error = fmt.Sprintf("device %s already belongs to source %q (#%d)", e.key, d.Source, d.ID)
+
+					res.Conflicts++
+					if len(res.Warnings) < 50 {
+						res.Warnings = append(res.Warnings, result.Error)
+					}
+				case d.Active && d.UserID != nil && *d.UserID == userID && (e.name == "" || e.name == d.Name):
+					result.Status = "unchanged"
+					res.DevicesUnchanged++
+				default:
+					if d.Active {
+						result.Status = "updated"
+						res.DevicesUpdated++
+					} else {
+						result.Status = "reactivated"
+						res.DevicesReactivated++
+					}
+
+					if err := tx.Model(d).Updates(map[string]any{
+						"name": cmp.Or(e.name, d.Name), "user_id": userID, "active": true,
+					}).Error; err != nil {
+						return err
+					}
+				}
+
+				res.Results = append(res.Results, result)
+			}
+
+			if err := tx.CreateInBatches(newDevices, 100).Error; err != nil {
+				return err
+			}
+
+			active := tx.Model(&storage.Device{}).Where("COALESCE(o_auth_node, '') = '' AND source = ? AND active = ?", in.Source, true)
+			if len(in.Devices) > 0 && (len(entries) == 0 || in.DeactivateMissing && len(entries) == res.Conflicts) {
+				var count int64
+				if err := active.Count(&count).Error; err != nil {
 					return err
 				}
 
-				for i := range stale {
-					if listed.Contains(stale[i].NodeKey) {
-						continue
-					}
-
-					if err := tx.Model(&stale[i]).Update("active", false).Error; err != nil {
-						return err
-					}
-
-					res.DevicesDeactivated++
-					res.Results = append(res.Results, wire.SyncDeviceResult{NodeKey: stale[i].NodeKey, Status: "deactivated"})
+				if count > 0 {
+					return httpx.Invalid("no accepted devices in the request, refusing to deactivate %d active %q devices", count, in.Source)
 				}
 			}
+
+			if !in.DeactivateMissing {
+				return nil
+			}
+
+			var current []storage.Device
+			if err := active.Select("id", "node_key").Find(&current).Error; err != nil {
+				return err
+			}
+
+			var stale []uint
+
+			for _, d := range current {
+				if !listed.Contains(d.NodeKey) {
+					stale = append(stale, d.ID)
+					res.Results = append(res.Results, wire.SyncDeviceResult{NodeKey: d.NodeKey, Status: "deactivated"})
+				}
+			}
+
+			for batch := range slices.Chunk(stale, 500) {
+				if err := tx.Model(&storage.Device{}).Where("id IN ?", batch).Update("active", false).Error; err != nil {
+					return err
+				}
+			}
+
+			res.DevicesDeactivated = len(stale)
 
 			return nil
 		})

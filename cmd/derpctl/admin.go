@@ -1,12 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -35,6 +35,7 @@ type Resource struct {
 
 func (c *Client) Do(cmd *cobra.Command, method, path string, query url.Values, body any) ([]byte, error) {
 	tr, base := transport.Transport(c.Server)
+	defer tr.CloseIdleConnections()
 
 	req := resty.New().SetTransport(tr).SetBaseURL(base).SetRedirectPolicy(resty.NoRedirectPolicy()).R().SetContext(cmd.Context()).SetQueryParamsFromValues(query)
 	if c.Token != "" {
@@ -63,7 +64,7 @@ func (c *Client) Do(cmd *cobra.Command, method, path string, query url.Values, b
 	return res.Body(), nil
 }
 
-func (c *Client) Print(data []byte, columns []string) error {
+func (c *Client) Print(data []byte, columns []string, pick string) error {
 	if c.Output == "json" || len(columns) == 0 {
 		var buf bytes.Buffer
 		if json.Indent(&buf, data, "", "  ") == nil {
@@ -74,6 +75,15 @@ func (c *Client) Print(data []byte, columns []string) error {
 		_, err := os.Stdout.Write(data)
 
 		return err
+	}
+
+	if pick != "" {
+		var result map[string]json.RawMessage
+		if err := json.Unmarshal(data, &result); err != nil {
+			return err
+		}
+
+		data = result[pick]
 	}
 
 	var v any
@@ -151,7 +161,7 @@ func (c *Client) Run(cmd *cobra.Command, method, path string, query url.Values, 
 		return err
 	}
 
-	return c.Print(out, columns)
+	return c.Print(out, columns, "")
 }
 
 func (c *Client) IDCmd(base, use, short string, fn func(*cobra.Command, string) error) *cobra.Command {
@@ -194,16 +204,7 @@ func (c *Client) Simple(use, short, path, pick string, columns []string, queries
 				return err
 			}
 
-			if pick != "" && c.Output != "json" {
-				var v map[string]json.RawMessage
-				if err := json.Unmarshal(out, &v); err != nil {
-					return err
-				}
-
-				out = v[pick]
-			}
-
-			return c.Print(out, columns)
+			return c.Print(out, columns, pick)
 		},
 	}
 
@@ -334,29 +335,22 @@ func NewAdminCmds(c *Client) []*cobra.Command {
 		{Flag: "insecure-for-tests", Key: "insecure_for_tests", Kind: "bool", Usage: "clients skip TLS verification (testing only)"},
 	}
 
-	var setWorkersWorkers []string
+	var workerIDs []string
 
-	setWorkers := &cobra.Command{
-		Use: "set-workers ID", Short: "Replace the workers a group may use (no --worker clears the grants)", Args: cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if _, err := strconv.ParseUint(args[0], 10, 64); err != nil {
-				return fmt.Errorf("invalid id %q", args[0])
+	setWorkers := c.IDCmd("/v1/groups", "set-workers", "Replace the workers a group may use (no --worker clears the grants)", func(cmd *cobra.Command, path string) error {
+		ids := make([]uint64, len(workerIDs))
+		for i, value := range workerIDs {
+			id, err := strconv.ParseUint(strings.TrimSpace(value), 10, 64)
+			if err != nil {
+				return fmt.Errorf("--worker: %w", err)
 			}
 
-			ids := make([]uint64, len(setWorkersWorkers))
-			for i, s := range setWorkersWorkers {
-				id, err := strconv.ParseUint(strings.TrimSpace(s), 10, 64)
-				if err != nil {
-					return fmt.Errorf("--worker: %w", err)
-				}
+			ids[i] = id
+		}
 
-				ids[i] = id
-			}
-
-			return c.Run(cmd, http.MethodPut, "/v1/groups/"+args[0]+"/workers", nil, map[string]any{"worker_ids": ids}, nil)
-		},
-	}
-	setWorkers.Flags().StringSliceVar(&setWorkersWorkers, "worker", nil, "worker ID granted to the group (repeatable)")
+		return c.Run(cmd, http.MethodPut, path+"/workers", nil, map[string]any{"worker_ids": ids}, nil)
+	})
+	setWorkers.Flags().StringSliceVar(&workerIDs, "worker", nil, "worker ID granted to the group (repeatable)")
 
 	userDevices := c.IDCmd("/v1/users", "devices", "List the devices of a user", func(cmd *cobra.Command, path string) error {
 		return c.Run(cmd, http.MethodGet, path+"/devices", nil, nil, deviceColumns)
@@ -371,19 +365,25 @@ func NewAdminCmds(c *Client) []*cobra.Command {
 		Short: `Upsert devices from "user nodekey:... [name]" lines ("-" = stdin)`,
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			read := os.ReadFile
-			if args[0] == "-" {
-				read = func(string) ([]byte, error) { return io.ReadAll(os.Stdin) }
+			reader := cmd.InOrStdin()
+
+			if args[0] != "-" {
+				file, err := os.Open(args[0])
+				if err != nil {
+					return err
+				}
+				defer func() { _ = file.Close() }()
+
+				reader = file
 			}
 
-			data, err := read(args[0])
-			if err != nil {
-				return err
-			}
+			in := wire.SyncInput{Source: syncSource, DeactivateMissing: syncDeactivate, Devices: []wire.SyncDevice{}}
+			scanner := bufio.NewScanner(reader)
+			scanner.Buffer(nil, 4<<20)
 
-			in := wire.SyncInput{Source: syncSource, DeactivateMissing: syncDeactivate, Devices: make([]wire.SyncDevice, 0)}
+			for scanner.Scan() {
+				line := scanner.Text()
 
-			for line := range strings.Lines(string(data)) {
 				parts := strings.Fields(line)
 				if len(parts) == 0 || strings.HasPrefix(parts[0], "#") {
 					continue
@@ -396,7 +396,16 @@ func NewAdminCmds(c *Client) []*cobra.Command {
 				in.Devices = append(in.Devices, wire.SyncDevice{User: parts[0], NodeKey: parts[1], Name: strings.Join(parts[2:], " ")})
 			}
 
-			return c.Run(cmd, http.MethodPost, "/v1/devices/sync", nil, in, []string{"node_key", "status", "error"})
+			if err := scanner.Err(); err != nil {
+				return err
+			}
+
+			out, err := c.Do(cmd, http.MethodPost, "/v1/devices/sync", nil, in)
+			if err != nil {
+				return err
+			}
+
+			return c.Print(out, []string{"node_key", "status", "error"}, "results")
 		},
 	}
 	syncCmd.Flags().StringVar(&syncSource, "source", "manual", "source label stamped on created users and devices; deactivation is scoped to it")
@@ -439,12 +448,7 @@ func NewAdminCmds(c *Client) []*cobra.Command {
 
 	settings := &cobra.Command{Use: "settings", Short: "Show or change worker settings"}
 
-	settingsGet := &cobra.Command{
-		Use: "get", Short: "Show settings", Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			return c.Run(cmd, http.MethodGet, "/v1/settings", nil, nil, nil)
-		},
-	}
+	settingsGet := c.Simple("get", "Show settings", "/v1/settings", "", nil)
 
 	settingsFields := []field{
 		{Flag: "derpmap-token", Key: "derpmap_token", Kind: "string", Usage: "token protecting /derpmap/* (empty = public)"},

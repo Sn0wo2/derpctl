@@ -45,3 +45,9 @@ func (c *Session) Take(at time.Time) (wire.Record, bool) {
 
 	return rec, rec.Up != 0 || rec.Down != 0
 }
+
+func (c *Session) Kick(reason string) {
+	if c.Reason.CompareAndSwap(nil, &reason) {
+		go c.Stop()
+	}
+}

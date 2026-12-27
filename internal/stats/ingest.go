@@ -5,12 +5,9 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"strings"
-	"sync"
 	"time"
 
 	"github.com/Sn0wo2/caelum"
-	"github.com/Sn0wo2/derpctl/internal/common"
 	"github.com/Sn0wo2/derpctl/internal/storage"
 	"github.com/Sn0wo2/derpctl/internal/wire"
 	"github.com/samber/lo"
@@ -18,13 +15,13 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-const insertBatch, lookupBatch = 16, 500
+const insertBatch = 100
 
 type Accounting struct {
-	DB                              *gorm.DB
-	HourlyRetention, DailyRetention time.Duration
-	NotifyChange                    func()
-	workerLocks                     [64]sync.Mutex
+	DB                                 *gorm.DB
+	HourlyRetention, DailyRetention    time.Duration
+	SessionRetention, ScheduleInterval time.Duration
+	NotifyChange                       func()
 }
 
 func getOrNew[K comparable, V any](m map[K]*V, key K) *V {
@@ -39,8 +36,8 @@ func getOrNew[K comparable, V any](m map[K]*V, key K) *V {
 
 var (
 	errWorkerGone  = errors.New("worker no longer exists")
-	deviceColumns  = []string{"id", "node_key", "user_id", "quota_bytes", "quota_mode", "quota_reset", "quota_reset_day", "quota_period_start", "rate_up_bps", "rate_down_bps", "quota_used_up", "quota_used_down"}
-	userColumns    = []string{"id", "quota_bytes", "quota_mode", "quota_reset", "quota_reset_day", "quota_period_start", "rate_up_bps", "rate_down_bps", "quota_used_up", "quota_used_down"}
+	deviceColumns  = []string{"id", "node_key", "user_id", "quota_bytes", "quota_mode", "quota_reset", "quota_reset_day", "quota_period_start", "quota_used_up", "quota_used_down"}
+	userColumns    = []string{"id", "quota_bytes", "quota_mode", "quota_reset", "quota_reset_day", "quota_period_start", "quota_used_up", "quota_used_down"}
 	rollupConflict = clause.OnConflict{
 		Columns: []clause.Column{{Name: "bucket"}, {Name: "worker_id"}, {Name: "device_id"}, {Name: "user_id"}},
 		DoUpdates: clause.Assignments(map[string]any{
@@ -95,15 +92,11 @@ func (d *Delta) Add(up, down int64) {
 	d.down += down
 }
 
-func (a *Accounting) Ingest(ctx context.Context, workerID uint, addr string, rep *wire.RecordsResponse) (int64, error) {
-	mu := &a.workerLocks[workerID%uint(len(a.workerLocks))]
-	mu.Lock()
-	defer mu.Unlock()
-
+func (a *Accounting) Ingest(ctx context.Context, workerID uint, streamID string, info wire.WorkerInfo, records []wire.Record) (int64, error) {
 	var res IngestResult
 
 	err := a.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) (err error) {
-		res, err = a.Apply(tx, workerID, addr, rep, time.Now().UTC())
+		res, err = a.Apply(tx, workerID, streamID, info, records, time.Now().UTC())
 
 		return err
 	})
@@ -118,42 +111,68 @@ func (a *Accounting) Ingest(ctx context.Context, workerID uint, addr string, rep
 	return res.acked, nil
 }
 
-func (a *Accounting) Apply(tx *gorm.DB, workerID uint, addr string, rep *wire.RecordsResponse, now time.Time) (IngestResult, error) {
-	cursor := storage.IngestCursor{WorkerID: workerID, StreamID: rep.StreamID}
+func (a *Accounting) Apply(tx *gorm.DB, workerID uint, streamID string, info wire.WorkerInfo, records []wire.Record, now time.Time) (IngestResult, error) {
+	cursor := storage.IngestCursor{WorkerID: workerID, StreamID: streamID}
 	if err := tx.FirstOrCreate(&cursor).Error; err != nil {
 		return IngestResult{}, err
 	}
 
-	slices.SortStableFunc(rep.Records, func(a, b wire.Record) int { return cmp.Compare(a.Seq, b.Seq) })
+	first, _ := slices.BinarySearchFunc(records, cursor.LastSeq+1, func(r wire.Record, seq int64) int {
+		return cmp.Compare(r.Seq, seq)
+	})
+	fresh := records[first:]
 
-	var fresh []wire.Record
-
-	acked := cursor.LastSeq
-	for _, rec := range rep.Records {
-		if rec.Seq > acked {
-			acked = rec.Seq
-			fresh = append(fresh, rec)
-		}
-	}
-
-	res := IngestResult{acked: acked}
-
-	for i := range fresh {
-		fresh[i].NodeKey, _ = common.NormalizeNodeKey(fresh[i].NodeKey)
-	}
-
-	var reset int
-
+	res := IngestResult{acked: cursor.LastSeq}
 	if len(fresh) > 0 {
-		var resetErr error
-		if reset, resetErr = ResetQuotas(tx, now); resetErr != nil {
-			return IngestResult{}, resetErr
-		}
+		res.acked = fresh[len(fresh)-1].Seq
 	}
 
-	byKey, owners, err := Lookup(tx, fresh)
+	keys := lo.FilterMap(fresh, func(rec wire.Record, _ int) (string, bool) { return rec.NodeKey, rec.NodeKey != "" })
+
+	devicesByKey, err := storage.FindIn[storage.Device](tx, "node_key", keys, deviceColumns...)
 	if err != nil {
 		return IngestResult{}, err
+	}
+
+	userIDs := lo.FilterMap(devicesByKey, func(d storage.Device, _ int) (uint, bool) { return lo.FromPtr(d.UserID), d.UserID != nil })
+
+	usersByID, err := storage.FindIn[storage.User](tx, "id", userIDs, userColumns...)
+	if err != nil {
+		return IngestResult{}, err
+	}
+
+	reset := func(model any, l storage.Limits, u *storage.Usage) error {
+		start := storage.PeriodStart(l.QuotaReset, l.QuotaResetDay, now)
+		if !u.QuotaPeriodStart.Before(start) {
+			return nil
+		}
+
+		u.QuotaPeriodStart, u.QuotaUsedUp, u.QuotaUsedDown = start, 0, 0
+		res.crossed = true
+
+		return tx.Model(model).UpdateColumns(map[string]any{
+			"quota_period_start": start, "quota_used_up": 0, "quota_used_down": 0,
+		}).Error
+	}
+
+	byKey := make(map[string]*storage.Device, len(devicesByKey))
+	for i := range devicesByKey {
+		d := &devicesByKey[i]
+		if err := reset(d, d.Limits, &d.Usage); err != nil {
+			return IngestResult{}, err
+		}
+
+		byKey[d.NodeKey] = d
+	}
+
+	owners := make(map[uint]*storage.User, len(usersByID))
+	for i := range usersByID {
+		u := &usersByID[i]
+		if err := reset(u, u.Limits, &u.Usage); err != nil {
+			return IngestResult{}, err
+		}
+
+		owners[u.ID] = u
 	}
 
 	agg := a.Aggregate(workerID, fresh, byKey, owners, now)
@@ -163,8 +182,8 @@ func (a *Accounting) Apply(tx *gorm.DB, workerID uint, addr string, rep *wire.Re
 	}
 
 	w := tx.Model(&storage.Worker{}).Where("id = ?", workerID).UpdateColumns(map[string]any{
-		"last_seen_at": now, "last_addr": addr,
-		"version": rep.Info.Version, "public_key": rep.Info.PublicKey, "applied_revision": rep.Info.AppliedRevision,
+		"last_seen_at": now, "last_addr": "local",
+		"version": info.Version, "public_key": info.PublicKey, "applied_revision": info.AppliedRevision,
 		"total_up": gorm.Expr("total_up + ?", agg.total.up), "total_down": gorm.Expr("total_down + ?", agg.total.down),
 	})
 	if w.Error != nil {
@@ -175,44 +194,31 @@ func (a *Accounting) Apply(tx *gorm.DB, workerID uint, addr string, rep *wire.Re
 		return IngestResult{}, errWorkerGone
 	}
 
+	applyDeltas := func(rows [][]any, update string) error {
+		for chunk := range slices.Chunk(rows, insertBatch) {
+			values := clause.Expr{SQL: "VALUES ?", Vars: []any{chunk}, WithoutParentheses: true}
+			if err := tx.Exec(update, values).Error; err != nil {
+				return err
+			}
+		}
+
+		return nil
+	}
+
 	devices := make([][]any, 0, len(agg.devices))
 	for id, usage := range agg.devices {
 		devices = append(devices, []any{id, usage.quota.up, usage.quota.down, usage.up, usage.down, usage.seen})
 		res.crossed = res.crossed || PushedOver(usage.device.Limits, usage.device.Usage, usage.quota)
 	}
 
-	applyDeltas := func(table, ddl string, width int, rows [][]any, update string) error {
-		if len(rows) == 0 {
-			return nil
-		}
-
-		if err := tx.Exec("CREATE TEMP TABLE IF NOT EXISTS " + table + " (" + ddl + ")").Error; err != nil {
-			return err
-		}
-
-		if err := tx.Exec("DELETE FROM " + table).Error; err != nil {
-			return err
-		}
-
-		pattern := "(" + strings.Repeat("?,", width-1) + "?),"
-		for chunk := range slices.Chunk(rows, 50) {
-			sql := "INSERT INTO " + table + " VALUES " + strings.TrimSuffix(strings.Repeat(pattern, len(chunk)), ",")
-			if err := tx.Exec(sql, slices.Concat(chunk...)...).Error; err != nil {
-				return err
-			}
-		}
-
-		return tx.Exec(update).Error
-	}
-
-	if err := applyDeltas("device_delta", "id INTEGER PRIMARY KEY, quota_up INTEGER NOT NULL, quota_down INTEGER NOT NULL, up INTEGER NOT NULL, down INTEGER NOT NULL, seen TEXT", 6, devices,
-		`UPDATE devices SET
+	if err := applyDeltas(devices, `WITH d(id,quota_up,quota_down,up,down,seen) AS (?)
+		UPDATE devices SET
 			quota_used_up = quota_used_up + d.quota_up,
 			quota_used_down = quota_used_down + d.quota_down,
 			total_up = total_up + d.up,
 			total_down = total_down + d.down,
 			last_seen_at = CASE WHEN last_seen_at IS NULL OR last_seen_at < d.seen THEN d.seen ELSE last_seen_at END
-		FROM device_delta d WHERE devices.id = d.id`); err != nil {
+		FROM d WHERE devices.id = d.id`); err != nil {
 		return IngestResult{}, err
 	}
 
@@ -222,17 +228,15 @@ func (a *Accounting) Apply(tx *gorm.DB, workerID uint, addr string, rep *wire.Re
 		res.crossed = res.crossed || PushedOver(usage.user.Limits, usage.user.Usage, usage.quota)
 	}
 
-	if err := applyDeltas("user_delta", "id INTEGER PRIMARY KEY, quota_up INTEGER NOT NULL, quota_down INTEGER NOT NULL, up INTEGER NOT NULL, down INTEGER NOT NULL", 5, users,
-		`UPDATE users SET
+	if err := applyDeltas(users, `WITH d(id,quota_up,quota_down,up,down) AS (?)
+		UPDATE users SET
 			quota_used_up = quota_used_up + d.quota_up,
 			quota_used_down = quota_used_down + d.quota_down,
 			total_up = total_up + d.up,
 			total_down = total_down + d.down
-		FROM user_delta d WHERE users.id = d.id`); err != nil {
+		FROM d WHERE users.id = d.id`); err != nil {
 		return IngestResult{}, err
 	}
-
-	res.crossed = res.crossed || reset > 0
 
 	hourly := lo.MapToSlice(agg.hourly, func(key RollupKey, d *Rollup) storage.TrafficHourly {
 		return storage.TrafficHourly{
@@ -257,53 +261,13 @@ func (a *Accounting) Apply(tx *gorm.DB, workerID uint, addr string, rep *wire.Re
 		return IngestResult{}, err
 	}
 
-	if acked > cursor.LastSeq {
-		if err := tx.Model(&cursor).Update("last_seq", acked).Error; err != nil {
+	if res.acked > cursor.LastSeq {
+		if err := tx.Model(&cursor).Update("last_seq", res.acked).Error; err != nil {
 			return IngestResult{}, err
 		}
 	}
 
 	return res, nil
-}
-
-func Lookup(tx *gorm.DB, recs []wire.Record) (map[string]*storage.Device, map[uint]*storage.User, error) {
-	keys := lo.FilterMap(recs, func(rec wire.Record, _ int) (string, bool) { return rec.NodeKey, rec.NodeKey != "" })
-
-	slices.Sort(keys)
-	byKey := make(map[string]*storage.Device, len(keys))
-
-	var userIDs []uint
-
-	for batch := range slices.Chunk(slices.Compact(keys), lookupBatch) {
-		var devices []storage.Device
-		if err := tx.Select(deviceColumns).Where("node_key IN ?", batch).Find(&devices).Error; err != nil {
-			return nil, nil, err
-		}
-
-		for i := range devices {
-			byKey[devices[i].NodeKey] = &devices[i]
-			if devices[i].UserID != nil {
-				userIDs = append(userIDs, *devices[i].UserID)
-			}
-		}
-	}
-
-	slices.Sort(userIDs)
-
-	owners := make(map[uint]*storage.User)
-
-	for batch := range slices.Chunk(slices.Compact(userIDs), lookupBatch) {
-		var users []storage.User
-		if err := tx.Select(userColumns).Where("id IN ?", batch).Find(&users).Error; err != nil {
-			return nil, nil, err
-		}
-
-		for i := range users {
-			owners[users[i].ID] = &users[i]
-		}
-	}
-
-	return byKey, owners, nil
 }
 
 func (a *Accounting) Aggregate(workerID uint, recs []wire.Record, byKey map[string]*storage.Device, owners map[uint]*storage.User, now time.Time) *Aggregate {
@@ -314,6 +278,8 @@ func (a *Accounting) Aggregate(workerID uint, recs []wire.Record, byKey map[stri
 		daily:   map[RollupKey]*Rollup{},
 	}
 	limit := now.Add(time.Minute)
+	hourCutoff := now.Add(-a.HourlyRetention).Truncate(time.Hour)
+	dayCutoff := now.Add(-a.DailyRetention).Truncate(24 * time.Hour)
 
 	for _, rec := range recs {
 		dev := byKey[rec.NodeKey]
@@ -367,17 +333,18 @@ func (a *Accounting) Aggregate(workerID uint, recs []wire.Record, byKey map[stri
 				}
 			}
 
-			if b, ok := BucketOf(at, now, a.HourlyRetention, time.Hour); ok {
-				bucket := getOrNew(agg.hourly, RollupKey{b, devID, userID})
-				bucket.Add(up, down)
-
-				if rec.Transport == wire.TransportRelay {
-					bucket.relay.Add(up, down)
+			for _, series := range [...]struct {
+				bucket, cutoff time.Time
+				rows           map[RollupKey]*Rollup
+			}{
+				{at.Truncate(time.Hour), hourCutoff, agg.hourly},
+				{at.Truncate(24 * time.Hour), dayCutoff, agg.daily},
+			} {
+				if series.bucket.Before(series.cutoff) {
+					continue
 				}
-			}
 
-			if b, ok := BucketOf(at, now, a.DailyRetention, 24*time.Hour); ok {
-				bucket := getOrNew(agg.daily, RollupKey{b, devID, userID})
+				bucket := getOrNew(series.rows, RollupKey{series.bucket.Unix(), devID, userID})
 				bucket.Add(up, down)
 
 				if rec.Transport == wire.TransportRelay {

@@ -122,7 +122,7 @@ func (w *Worker) StartAdmin(app *nodus.Context) error {
 		return err
 	}
 
-	w.engine = control.NewEngine(database, cfg.Config, localID, w.dispatch)
+	w.engine = control.NewEngine(database, cfg.Config, localID, w.Dispatcher)
 	if err := w.SyncTailnets(app); err != nil {
 		return err
 	}
@@ -131,19 +131,39 @@ func (w *Worker) StartAdmin(app *nodus.Context) error {
 		return err
 	}
 
+	flushed := make(chan struct{}, 1)
+
 	if err := app.Go(func(ctx context.Context) error {
 		tick := time.NewTicker(w.cfg.FlushInterval)
 		defer tick.Stop()
 
+		for {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-tick.C:
+				w.Dispatcher.Flush()
+
+				select {
+				case flushed <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}); err != nil {
+		return err
+	}
+
+	if err := app.Go(func(ctx context.Context) error {
 		for ctx.Err() == nil {
 			records, err := w.ledger.Read(wire.MaxRecords)
 			if err == nil {
 				info := w.info
-				info.AppliedRevision = w.router.Revision()
+				info.AppliedRevision = w.Dispatcher.Revision()
 
 				var ack int64
 
-				ack, err = w.engine.Ingest(ctx, localID, "local", &wire.RecordsResponse{StreamID: w.ledger.StreamID, Info: info, Records: records})
+				ack, err = w.engine.Ingest(ctx, localID, w.ledger.StreamID, info, records)
 				if err == nil && len(records) > 0 && ack > 0 {
 					err = w.ledger.Ack(ack)
 				}
@@ -157,7 +177,7 @@ func (w *Worker) StartAdmin(app *nodus.Context) error {
 
 			select {
 			case <-ctx.Done():
-			case <-tick.C:
+			case <-flushed:
 			}
 		}
 

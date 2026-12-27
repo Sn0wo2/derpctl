@@ -27,27 +27,34 @@ type RelayGate struct {
 }
 
 func (d RelayGate) OpenRelay(nodes [2]key.NodePublic, addrs [2]netip.AddrPort) udprelay.Flow {
-	now := time.Now().UTC()
-
-	p := &RelayPair{d: d.Dispatcher}
-	for i, node := range nodes {
-		p.legs[i] = &transport.Session{
-			RelayUserID: d.UserID, ID: rand.Text(), Remote: addrs[i].String(), Transport: wire.TransportRelay,
-			Started: now, Key: node.String(), Stop: p.Close,
-		}
-	}
-
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
 	if nodes[0] == nodes[1] || nodes[0].IsZero() || nodes[1].IsZero() {
 		return nil
 	}
 
-	for _, leg := range p.legs {
-		if !d.router.Authorize(leg, leg.Key, now) {
+	keys := [2]string{nodes[0].String(), nodes[1].String()}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	now := time.Now().UTC()
+
+	p := &RelayPair{d: d.Dispatcher}
+	for i, k := range keys {
+		dev, ok := d.policy.Devices[k]
+		if !ok || (d.UserID != 0 && dev.UserID != d.UserID) || (!dev.ValidUntil.IsZero() && !now.Before(dev.ValidUntil)) {
 			return nil
 		}
+
+		leg := &transport.Session{
+			RelayUserID: d.UserID, ID: rand.Text(), Remote: addrs[i].String(), Transport: wire.TransportRelay,
+			Started: now, Key: k, Stop: p.Close,
+		}
+		if !dev.ValidUntil.IsZero() {
+			leg.Expiry.Store(&dev.ValidUntil)
+		}
+
+		leg.Limits.Store(d.limits[k])
+		p.legs[i] = leg
 	}
 
 	if d.ledgerBlocked.Load() || !d.app.Begin() {
@@ -66,14 +73,14 @@ func (p *RelayPair) Forward(sender, n int) bool {
 	defer p.mu.Unlock()
 
 	a, b := p.legs[sender], p.legs[1-sender]
-	if p.closed.Load() || p.legs[0].Reason.Load() != nil || p.legs[1].Reason.Load() != nil {
+	if p.Closed() {
 		return false
 	}
 
 	now := time.Now()
 	for _, leg := range p.legs {
 		if expiry := leg.Expiry.Load(); expiry != nil && !now.Before(*expiry) {
-			p.d.Kick(leg, "expired")
+			leg.Kick("expired")
 
 			return false
 		}

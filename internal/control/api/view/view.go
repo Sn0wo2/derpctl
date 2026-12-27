@@ -76,13 +76,7 @@ func (v View) Users(rows []storage.User) ([]wire.UserView, error) {
 	}
 
 	for i, u := range rows {
-		out[i] = wire.UserView{
-			ID: u.ID, Name: u.Name, Note: u.Note,
-			GroupID: u.GroupID, Source: u.Source, Banned: u.Banned,
-			BanReason: u.BanReason, ExpiresAt: u.ExpiresAt, Limits: wire.Limits(u.Limits),
-			Usage: wire.Usage(u.Usage), KickSeq: u.KickSeq, CreatedAt: u.CreatedAt,
-			UpdatedAt: u.UpdatedAt,
-		}
+		out[i].User = u
 
 		out[i].Devices, out[i].Connections, out[i].QuotaExceeded = devices[u.ID], conns[u.ID], u.Exceeded(u.Usage)
 		if u.GroupID != nil {
@@ -114,14 +108,7 @@ func (v View) Devices(rows []storage.Device) ([]wire.DeviceView, error) {
 	now := time.Now()
 
 	for i, d := range rows {
-		out[i] = wire.DeviceView{
-			ID: d.ID, UserID: d.UserID, Name: d.Name,
-			NodeKey: d.NodeKey, Note: d.Note, Source: d.Source,
-			Active: d.Active, Banned: d.Banned, BanReason: d.BanReason,
-			ExpiresAt: d.ExpiresAt, Limits: wire.Limits(d.Limits), Usage: wire.Usage(d.Usage),
-			KickSeq: d.KickSeq, LastSeenAt: d.LastSeenAt, CreatedAt: d.CreatedAt,
-			UpdatedAt: d.UpdatedAt,
-		}
+		out[i].Device = d
 
 		var user *storage.User
 		if d.UserID != nil {
@@ -148,17 +135,7 @@ func (v View) Workers(rows []storage.Worker) ([]wire.WorkerView, error) {
 	now := time.Now()
 
 	for i, w := range rows {
-		out[i] = wire.WorkerView{
-			ID: w.ID, Name: w.Name, Enabled: w.Enabled,
-			RegionID: w.RegionID, RegionCode: w.RegionCode,
-			RegionName: w.RegionName, HostName: w.HostName, IPv4: w.IPv4,
-			IPv6: w.IPv6, STUNPort: w.STUNPort, DERPPort: w.DERPPort,
-			STUNOnly: w.STUNOnly, CanPort80: w.CanPort80, CertName: w.CertName,
-			InsecureForTests: w.InsecureForTests, PublicKey: w.PublicKey, Version: w.Version,
-			LastSeenAt: w.LastSeenAt, LastAddr: w.LastAddr, AppliedRevision: w.AppliedRevision,
-			TotalUp: w.TotalUp, TotalDown: w.TotalDown, CreatedAt: w.CreatedAt,
-			UpdatedAt: w.UpdatedAt,
-		}
+		out[i].Worker = w
 		out[i].Online, out[i].Connections = w.Online(now), conns[w.ID]
 	}
 
@@ -186,10 +163,7 @@ func (v View) Groups(rows []storage.Group) ([]wire.GroupView, error) {
 	workers := lo.GroupByMap(grants, func(g storage.GroupWorker) (uint, uint) { return g.GroupID, g.WorkerID })
 
 	for i, g := range rows {
-		out[i] = wire.GroupView{
-			ID: g.ID, Name: g.Name, Note: g.Note,
-			CreatedAt: g.CreatedAt, UpdatedAt: g.UpdatedAt,
-		}
+		out[i].Group = g
 
 		workerIDs := workers[g.ID]
 		if workerIDs == nil {
@@ -265,13 +239,7 @@ func (v View) Sessions(rows []storage.Session) ([]wire.SessionView, error) {
 	}
 
 	for i, s := range rows {
-		out[i] = wire.SessionView{
-			Transport: s.Transport, ID: s.ID, WorkerID: s.WorkerID,
-			DeviceID: s.DeviceID, UserID: s.UserID, NodeKey: s.NodeKey,
-			ConnID: s.ConnID, Remote: s.Remote, StartedAt: s.StartedAt,
-			EndedAt: s.EndedAt, Up: s.Up, Down: s.Down,
-			Reason: s.Reason,
-		}
+		out[i].Session = s
 		out[i].WorkerName, out[i].DeviceName, out[i].UserName = workerNames[s.WorkerID], deviceNames[s.DeviceID], userNames[s.UserID]
 	}
 

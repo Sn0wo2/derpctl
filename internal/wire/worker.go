@@ -1,8 +1,6 @@
 package wire
 
-import (
-	"time"
-)
+import "time"
 
 const (
 	MaxRecords = 2000
@@ -13,25 +11,6 @@ const (
 	TransportRelay = "relay"
 )
 
-type Policy struct {
-	Verification *Verification  `json:"verification,omitempty"`
-	Revision     int64          `json:"revision"`
-	Devices      []DevicePolicy `json:"devices"`
-}
-
-type Verification struct {
-	Denied map[string]bool `json:"denied,omitempty"`
-}
-type DevicePolicy struct {
-	NodeKey     string     `json:"node_key"`
-	DeviceID    uint       `json:"device_id"`
-	UserID      uint       `json:"user_id,omitempty"`
-	RateUpBps   int64      `json:"rate_up_bps,omitempty"`
-	RateDownBps int64      `json:"rate_down_bps,omitempty"`
-	ValidUntil  *time.Time `json:"valid_until,omitempty"`
-	KickSeq     int64      `json:"kick_seq,omitempty"`
-}
-
 type WorkerInfo struct {
 	Version         string `json:"version"`
 	PublicKey       string `json:"public_key"`
@@ -40,7 +19,7 @@ type WorkerInfo struct {
 
 type Record struct {
 	Transport string     `json:"transport,omitempty"`
-	Seq       int64      `json:"seq"`
+	Seq       int64      `gorm:"primaryKey;autoIncrement:false" json:"seq"`
 	Kind      string     `json:"kind"`
 	At        time.Time  `json:"at"`
 	NodeKey   string     `json:"node_key"`
@@ -52,7 +31,8 @@ type Record struct {
 	Reason    string     `json:"reason,omitempty"`
 }
 
-type Conn struct {
+type LiveConn struct {
+	WorkerID  uint      `json:"worker_id"`
 	ID        string    `json:"id"`
 	NodeKey   string    `json:"node_key"`
 	Remote    string    `json:"remote"`
@@ -60,15 +40,4 @@ type Conn struct {
 	StartedAt time.Time `json:"started_at"`
 	Up        int64     `json:"up"`
 	Down      int64     `json:"down"`
-}
-
-type RecordsResponse struct {
-	StreamID string     `json:"stream_id"`
-	Info     WorkerInfo `json:"info"`
-	Records  []Record   `json:"records"`
-}
-
-type LiveConn struct {
-	WorkerID uint `json:"worker_id"`
-	Conn
 }

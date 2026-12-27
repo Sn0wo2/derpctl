@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/Sn0wo2/derpctl/internal/storage"
 	"github.com/oapi-codegen/nullable"
 )
 
@@ -22,100 +23,29 @@ func (o *Optional[T]) UnmarshalJSON(b []byte) error {
 }
 func (o Optional[T]) IsZero() bool { return !o.IsSpecified() }
 
-type Limits struct {
-	QuotaBytes    int64  `json:"quota_bytes"`
-	QuotaMode     string `json:"quota_mode"`
-	QuotaReset    string `json:"quota_reset"`
-	QuotaResetDay int    `json:"quota_reset_day"`
-	RateUpBps     int64  `json:"rate_up_bps"`
-	RateDownBps   int64  `json:"rate_down_bps"`
-}
-
-type Usage struct {
-	QuotaPeriodStart time.Time `json:"quota_period_start"`
-	QuotaUsedUp      int64     `json:"quota_used_up"`
-	QuotaUsedDown    int64     `json:"quota_used_down"`
-	TotalUp          int64     `json:"total_up"`
-	TotalDown        int64     `json:"total_down"`
-}
 type UserView struct {
-	ID        uint       `json:"id"`
-	Name      string     `json:"name"`
-	Note      string     `json:"note"`
-	GroupID   *uint      `json:"group_id,omitempty"`
-	Source    string     `json:"source"`
-	Banned    bool       `json:"banned"`
-	BanReason string     `json:"ban_reason,omitempty"`
-	ExpiresAt *time.Time `json:"expires_at,omitempty"`
-	Limits
-	Usage
-	KickSeq       int64     `json:"kick_seq"`
-	CreatedAt     time.Time `json:"created_at"`
-	UpdatedAt     time.Time `json:"updated_at"`
-	GroupName     string    `json:"group_name,omitempty"`
-	Devices       int64     `json:"devices"`
-	Connections   int       `json:"connections"`
-	QuotaExceeded bool      `json:"quota_exceeded"`
+	storage.User
+	GroupName     string `json:"group_name,omitempty"`
+	Devices       int64  `json:"devices"`
+	Connections   int    `json:"connections"`
+	QuotaExceeded bool   `json:"quota_exceeded"`
 }
 type DeviceView struct {
-	ID        uint       `json:"id"`
-	UserID    *uint      `json:"user_id,omitempty"`
-	Name      string     `json:"name"`
-	NodeKey   string     `json:"node_key"`
-	Note      string     `json:"note"`
-	Source    string     `json:"source"`
-	Active    bool       `json:"active"`
-	Banned    bool       `json:"banned"`
-	BanReason string     `json:"ban_reason,omitempty"`
-	ExpiresAt *time.Time `json:"expires_at,omitempty"`
-	Limits
-	Usage
-	KickSeq       int64      `json:"kick_seq"`
-	LastSeenAt    *time.Time `json:"last_seen_at,omitempty"`
-	CreatedAt     time.Time  `json:"created_at"`
-	UpdatedAt     time.Time  `json:"updated_at"`
-	UserName      string     `json:"user_name"`
-	Connections   int        `json:"connections"`
-	QuotaExceeded bool       `json:"quota_exceeded"`
-	Allowed       bool       `json:"allowed"`
+	storage.Device
+	UserName      string `json:"user_name"`
+	Connections   int    `json:"connections"`
+	QuotaExceeded bool   `json:"quota_exceeded"`
+	Allowed       bool   `json:"allowed"`
 }
 type WorkerView struct {
-	ID      uint   `json:"id"`
-	Name    string `json:"name"`
-	Enabled bool   `json:"enabled"`
-
-	RegionID         int        `json:"region_id"`
-	RegionCode       string     `json:"region_code"`
-	RegionName       string     `json:"region_name"`
-	HostName         string     `json:"hostname"`
-	IPv4             string     `json:"ipv4,omitempty"`
-	IPv6             string     `json:"ipv6,omitempty"`
-	STUNPort         int        `json:"stun_port"`
-	DERPPort         int        `json:"derp_port"`
-	STUNOnly         bool       `json:"stun_only"`
-	CanPort80        bool       `json:"can_port_80"`
-	CertName         string     `json:"cert_name,omitempty"`
-	InsecureForTests bool       `json:"insecure_for_tests"`
-	PublicKey        string     `json:"public_key,omitempty"`
-	Version          string     `json:"version,omitempty"`
-	LastSeenAt       *time.Time `json:"last_seen_at,omitempty"`
-	LastAddr         string     `json:"last_addr,omitempty"`
-	AppliedRevision  int64      `json:"applied_revision"`
-	TotalUp          int64      `json:"total_up"`
-	TotalDown        int64      `json:"total_down"`
-	CreatedAt        time.Time  `json:"created_at"`
-	UpdatedAt        time.Time  `json:"updated_at"`
-	Online           bool       `json:"online"`
-	Connections      int        `json:"connections"`
+	storage.Worker
+	Online      bool `json:"online"`
+	Connections int  `json:"connections"`
 }
 type GroupView struct {
-	ID        uint      `json:"id"`
-	Name      string    `json:"name"`
-	Note      string    `json:"note"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
-	Users     int64     `json:"users"`
-	WorkerIDs []uint    `json:"worker_ids"`
+	storage.Group
+	Users     int64  `json:"users"`
+	WorkerIDs []uint `json:"worker_ids"`
 }
 type SettingsView struct {
 	DERPMapToken       string `json:"derpmap_token"`
@@ -171,22 +101,10 @@ type ConnView struct {
 	UserName   string `json:"user_name"`
 }
 type SessionView struct {
-	Transport  string    `json:"transport,omitempty"`
-	ID         uint      `json:"id"`
-	WorkerID   uint      `json:"worker_id"`
-	DeviceID   uint      `json:"device_id"`
-	UserID     uint      `json:"user_id"`
-	NodeKey    string    `json:"node_key"`
-	ConnID     string    `json:"conn_id"`
-	Remote     string    `json:"remote"`
-	StartedAt  time.Time `json:"started_at"`
-	EndedAt    time.Time `json:"ended_at"`
-	Up         int64     `json:"up"`
-	Down       int64     `json:"down"`
-	Reason     string    `json:"reason,omitempty"`
-	WorkerName string    `json:"worker_name"`
-	DeviceName string    `json:"device_name"`
-	UserName   string    `json:"user_name"`
+	storage.Session
+	WorkerName string `json:"worker_name"`
+	DeviceName string `json:"device_name"`
+	UserName   string `json:"user_name"`
 }
 type LimitsInput struct {
 	QuotaBytes    *int64  `json:"quota_bytes"`

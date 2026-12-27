@@ -2,7 +2,6 @@ package control
 
 import (
 	"cmp"
-	"slices"
 	"time"
 
 	"github.com/Sn0wo2/derpctl/internal/dispatch"
@@ -13,12 +12,13 @@ import (
 )
 
 type Config struct {
-	HourlyRetention  time.Duration
-	DailyRetention   time.Duration
-	SessionRetention time.Duration
-	ScheduleInterval time.Duration
-	PolicyInterval   time.Duration
-	PolicyDebounce   time.Duration
+	AllowVerifiedUnregistered bool
+	HourlyRetention           time.Duration
+	DailyRetention            time.Duration
+	SessionRetention          time.Duration
+	ScheduleInterval          time.Duration
+	PolicyInterval            time.Duration
+	PolicyDebounce            time.Duration
 }
 
 var DefaultConfig = Config{
@@ -38,27 +38,21 @@ func (c Config) Normalize() Config {
 }
 
 type Engine struct {
-	*PolicyEngine
-	*stats.Accounting
-
-	sched *stats.Scheduler
+	cfg      Config
+	dirty    chan struct{}
+	workerID uint
+	dispatch *dispatch.Dispatcher
+	stats.Accounting
 }
 
 func NewEngine(db *gorm.DB, cfg Config, workerID uint, dispatcher *dispatch.Dispatcher) *Engine {
 	e := &Engine{
-		PolicyEngine: &PolicyEngine{db: db, cfg: cfg, workerID: workerID, dispatch: dispatcher, dirty: make(chan struct{}, 1)},
+		cfg: cfg, workerID: workerID, dispatch: dispatcher, dirty: make(chan struct{}, 1),
 	}
-	e.Accounting = &stats.Accounting{
+	e.Accounting = stats.Accounting{
 		DB: db, NotifyChange: e.Changed,
 		HourlyRetention: cfg.HourlyRetention, DailyRetention: cfg.DailyRetention,
-	}
-	e.sched = &stats.Scheduler{
-		DB: db,
-		Config: stats.ScheduleConfig{
-			HourlyRetention: cfg.HourlyRetention, DailyRetention: cfg.DailyRetention,
-			SessionRetention: cfg.SessionRetention, ScheduleInterval: cfg.ScheduleInterval,
-		},
-		Changed: e.Changed,
+		SessionRetention: cfg.SessionRetention, ScheduleInterval: cfg.ScheduleInterval,
 	}
 
 	return e
@@ -69,7 +63,7 @@ func (e *Engine) Enable(app *nodus.Context) error {
 		return err
 	}
 
-	if err := app.Go(e.sched.ScheduleLoop); err != nil {
+	if err := app.Go(e.ScheduleLoop); err != nil {
 		return err
 	}
 
@@ -77,13 +71,5 @@ func (e *Engine) Enable(app *nodus.Context) error {
 }
 
 func (e *Engine) Live() []wire.LiveConn {
-	conns := e.dispatch.LiveConns()
-	slices.SortFunc(conns, func(a, b wire.Conn) int { return cmp.Or(a.StartedAt.Compare(b.StartedAt), cmp.Compare(a.ID, b.ID)) })
-
-	out := make([]wire.LiveConn, len(conns))
-	for i, c := range conns {
-		out[i] = wire.LiveConn{WorkerID: e.workerID, Conn: c}
-	}
-
-	return out
+	return e.dispatch.LiveConns(e.workerID)
 }

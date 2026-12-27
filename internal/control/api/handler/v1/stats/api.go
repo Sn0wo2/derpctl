@@ -89,7 +89,7 @@ func Register(g *echo.Group, views view.View, version string) {
 
 		conns := views.Source.Live()
 		if workerID != nil {
-			conns = slices.DeleteFunc(slices.Clone(conns), func(c wire.LiveConn) bool { return c.WorkerID != *workerID })
+			conns = slices.DeleteFunc(conns, func(c wire.LiveConn) bool { return c.WorkerID != *workerID })
 		}
 
 		views, err := views.Connections(conns)
